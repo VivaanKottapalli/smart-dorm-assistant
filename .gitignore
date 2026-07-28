@@ -6,6 +6,7 @@ venv/
 __pycache__/
 *.py[cod]
 *.log
+.codex-logs/
 
 # Environment variables
 .env
@@ -35,3 +36,4 @@ backend/runtime-smoke.db
 backend/*-smoke.db
 backend/migration-*-smoke*.db
 esp32/secrets.h
+backend/firmware_releases/*.bin

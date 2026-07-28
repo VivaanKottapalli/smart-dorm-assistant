@@ -12,7 +12,8 @@ from sqlalchemy.exc import SQLAlchemyError
 from app.config import settings
 from app.database import engine
 from app.exceptions import AppError, install_exception_handlers
-from app.routers import auth, devices, readings, websockets
+from app.routers import alerts, auth, devices, firmware, readings, websockets
+from app.services.alerts import alert_monitor
 from app.services.websockets import connection_manager
 
 
@@ -45,9 +46,11 @@ logging.getLogger("uvicorn.error").addFilter(CredentialRedactionFilter())
 @asynccontextmanager
 async def lifespan(_: FastAPI):
     await connection_manager.start()
+    await alert_monitor.start()
     try:
         yield
     finally:
+        await alert_monitor.shutdown()
         await connection_manager.shutdown()
 
 
@@ -90,6 +93,8 @@ app.include_router(auth.router)
 app.include_router(devices.router)
 app.include_router(readings.router)
 app.include_router(websockets.router)
+app.include_router(alerts.router)
+app.include_router(firmware.router)
 
 
 @app.get("/health")

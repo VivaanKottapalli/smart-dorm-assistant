@@ -14,6 +14,7 @@ enum class ScreenId : uint8_t {
   ALERTS,
   SETUP,
   ACTION_MENU,
+  OTA,
 };
 
 class DisplayUi {
@@ -41,6 +42,7 @@ class DisplayUi {
   void renderAlerts(const DeviceSnapshot& snapshot, uint32_t nowMs);
   void renderSetup(const DeviceSnapshot& snapshot, uint32_t nowMs);
   void renderActionMenu(const DeviceSnapshot& snapshot, uint32_t nowMs);
+  void renderOta(const DeviceSnapshot& snapshot, uint32_t nowMs);
 
   void drawHeader(const char* title, const DeviceSnapshot& snapshot);
   void drawWifiGlyph(int16_t x, int16_t y, int32_t rssi, bool online);

@@ -26,6 +26,14 @@ class Device(Base):
     last_seen = Column(DateTime(timezone=True), nullable=True)
     wifi_rssi = Column(Integer, nullable=True)
     uptime_seconds = Column(BigInteger, nullable=True)
+    hardware_model = Column(String(64), nullable=False, default="esp32-generic")
+    expected_reporting_interval_seconds = Column(Integer, nullable=False, default=5)
+    buffered_reading_count = Column(Integer, nullable=False, default=0)
+    oldest_buffered_at = Column(DateTime(timezone=True), nullable=True)
+    oldest_buffered_age_seconds = Column(BigInteger, nullable=True)
+    dropped_reading_count = Column(BigInteger, nullable=False, default=0)
+    last_upload_success_at = Column(DateTime(timezone=True), nullable=True)
+    retry_state = Column(String(32), nullable=False, default="idle")
     created_at = Column(DateTime(timezone=True), default=utc_now, nullable=False)
     updated_at = Column(
         DateTime(timezone=True),
@@ -37,6 +45,24 @@ class Device(Base):
     owner = relationship("User", back_populates="devices")
     readings = relationship(
         "SensorReading",
+        back_populates="device",
+        cascade="all, delete-orphan",
+        passive_deletes=True,
+    )
+    alert_preferences = relationship(
+        "AlertPreference",
+        back_populates="device",
+        cascade="all, delete-orphan",
+        passive_deletes=True,
+    )
+    alerts = relationship(
+        "Alert",
+        back_populates="device",
+        cascade="all, delete-orphan",
+        passive_deletes=True,
+    )
+    firmware_updates = relationship(
+        "FirmwareUpdate",
         back_populates="device",
         cascade="all, delete-orphan",
         passive_deletes=True,

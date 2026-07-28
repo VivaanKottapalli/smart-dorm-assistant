@@ -36,6 +36,8 @@ export function useDeviceWebSocket({
   enabled,
   onReading,
   onDeviceStatus,
+  onAlert,
+  onFirmwareUpdate,
   onUnauthorized
 }) {
   const [connectionStatus, setConnectionStatus] = useState('idle')
@@ -43,11 +45,29 @@ export function useDeviceWebSocket({
   const [reconnectAttempt, setReconnectAttempt] = useState(0)
   const startRef = useRef(null)
   const stopRef = useRef(null)
-  const callbacksRef = useRef({ onReading, onDeviceStatus, onUnauthorized })
+  const callbacksRef = useRef({
+    onReading,
+    onDeviceStatus,
+    onAlert,
+    onFirmwareUpdate,
+    onUnauthorized
+  })
 
   useEffect(() => {
-    callbacksRef.current = { onReading, onDeviceStatus, onUnauthorized }
-  }, [onReading, onDeviceStatus, onUnauthorized])
+    callbacksRef.current = {
+      onReading,
+      onDeviceStatus,
+      onAlert,
+      onFirmwareUpdate,
+      onUnauthorized
+    }
+  }, [
+    onReading,
+    onDeviceStatus,
+    onAlert,
+    onFirmwareUpdate,
+    onUnauthorized
+  ])
 
   const connect = useCallback(() => {
     startRef.current?.()
@@ -170,6 +190,20 @@ export function useDeviceWebSocket({
 
           if (message.type === 'device_status') {
             callbacksRef.current.onDeviceStatus?.(message, deviceId)
+            return
+          }
+
+          if (
+            ['alert_new', 'alert_update', 'alert_resolved', 'alert_acknowledged']
+              .includes(message.type) &&
+            message.alert
+          ) {
+            callbacksRef.current.onAlert?.(message, deviceId)
+            return
+          }
+
+          if (message.type === 'firmware_update' && message.update) {
+            callbacksRef.current.onFirmwareUpdate?.(message.update, deviceId)
           }
         }
 

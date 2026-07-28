@@ -117,6 +117,12 @@ class DeviceConnectionManager:
     async def broadcast_device_status(self, device_id: int, payload: dict) -> None:
         await self._broadcast(device_id, payload)
 
+    async def broadcast_alert(self, device_id: int, payload: dict) -> None:
+        await self._broadcast(device_id, payload)
+
+    async def broadcast_firmware_update(self, device_id: int, payload: dict) -> None:
+        await self._broadcast(device_id, payload)
+
     async def _broadcast(self, device_id: int, payload: dict) -> None:
         async with self._lock:
             connections = list(self._connections.get(device_id, {}).values())
@@ -226,6 +232,16 @@ def sensor_reading_message(reading, device) -> dict:
             "noise": reading.noise,
             "wifi_rssi": reading.wifi_rssi,
             "uptime_seconds": reading.uptime_seconds,
+            "event_id": reading.event_id,
+            "device_sequence": reading.device_sequence,
+            "captured_at": (
+                _iso_timestamp(reading.captured_at)
+                if reading.captured_at is not None
+                else None
+            ),
+            "time_trusted": reading.time_trusted,
+            "schema_version": reading.schema_version,
+            "retry_count": reading.retry_count,
             "firmware_version": device.firmware_version,
             "timestamp": _iso_timestamp(reading.timestamp),
             "device_id": reading.device_id,

@@ -1,4 +1,10 @@
 from app.schemas.auth import TokenResponse, UserCreate, UserLogin, UserPublic
+from app.schemas.alert import (
+    AlertPreferencePublic,
+    AlertPreferenceUpdate,
+    AlertPublic,
+    UnreadAlertCount,
+)
 from app.schemas.device import (
     DeviceCreate,
     DeviceCreated,
@@ -7,6 +13,15 @@ from app.schemas.device import (
     DeviceUpdate,
     WebSocketTicket,
 )
+from app.schemas.firmware import (
+    DeviceFirmwareReport,
+    FirmwareReleasePublic,
+    FirmwareStatusPublic,
+    FirmwareUpdatePublic,
+    FirmwareUpdateRequest,
+    PendingFirmwareResponse,
+    PendingFirmwareUpdate,
+)
 from app.schemas.reading import (
     IngestAccepted,
     MetricSummary,
@@ -14,6 +29,9 @@ from app.schemas.reading import (
     ReadingSummary,
     SensorData,
     SensorReadingPublic,
+    TelemetryBatchItemResult,
+    TelemetryBatchRequest,
+    TelemetryBatchResponse,
 )
 
 
@@ -34,4 +52,18 @@ __all__ = [
     "MetricSummary",
     "ReadingSummary",
     "ReadingStats",
+    "TelemetryBatchRequest",
+    "TelemetryBatchItemResult",
+    "TelemetryBatchResponse",
+    "AlertPreferencePublic",
+    "AlertPreferenceUpdate",
+    "AlertPublic",
+    "UnreadAlertCount",
+    "FirmwareReleasePublic",
+    "FirmwareUpdatePublic",
+    "FirmwareStatusPublic",
+    "FirmwareUpdateRequest",
+    "DeviceFirmwareReport",
+    "PendingFirmwareUpdate",
+    "PendingFirmwareResponse",
 ]

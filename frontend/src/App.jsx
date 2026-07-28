@@ -24,6 +24,9 @@ import {
   DeviceKeyModal,
   EditDeviceModal
 } from './components/DeviceOnboarding'
+import { AlertsCenter } from './components/AlertsCenter'
+import { alertLabel } from './components/alertLabels'
+import { FirmwareControls } from './components/FirmwareControls'
 
 import {
   LineChart,
@@ -73,8 +76,16 @@ function App() {
   const [editingDevice, setEditingDevice] = useState(null)
   const [deletingDevice, setDeletingDevice] = useState(null)
   const [deviceAction, setDeviceAction] = useState(null)
+  const [alerts, setAlerts] = useState([])
+  const [alertPreferences, setAlertPreferences] = useState([])
+  const [alertsOpen, setAlertsOpen] = useState(false)
+  const [notificationPermission, setNotificationPermission] = useState(() => (
+    typeof Notification === 'undefined' ? 'unsupported' : Notification.permission
+  ))
+  const [firmwareUpdates, setFirmwareUpdates] = useState({})
   const statsRef = useRef(null)
   const seenReadingIdsRef = useRef(new Set())
+  const alertPreferencesRef = useRef([])
 
   const selectedDevice = devices.find(
     device => String(device.id) === String(selectedDeviceId)
@@ -99,6 +110,11 @@ function App() {
     return getDeviceStatus(selectedDevice, statusNow)
   }, [selectedDevice, statusNow])
   const deviceOnline = deviceStatus.state === 'online'
+  const unreadAlertCount = alerts.filter(item => !item.read_at).length
+
+  useEffect(() => {
+    alertPreferencesRef.current = alertPreferences
+  }, [alertPreferences])
 
   const fetchData = useCallback(async signal => {
     if (!authenticated || !selectedDeviceId) return
@@ -173,6 +189,10 @@ function App() {
     setEditingDevice(null)
     setDeletingDevice(null)
     setDeviceAction(null)
+    setAlerts([])
+    setAlertPreferences([])
+    setAlertsOpen(false)
+    setFirmwareUpdates({})
     setBackendStatus('unknown')
     navigate('/login', { replace: true })
   }, [navigate])
@@ -253,6 +273,61 @@ function App() {
     ))
   }, [clearDeviceData, selectedDeviceId])
 
+  const applyLiveAlert = useCallback((message, messageDeviceId) => {
+    const incoming = message.alert
+    if (!incoming) return
+    setAlerts(current => {
+      const exists = current.some(alertItem => alertItem.id === incoming.id)
+      const next = exists
+        ? current.map(alertItem => (
+            alertItem.id === incoming.id ? incoming : alertItem
+          ))
+        : [incoming, ...current]
+      return next.sort(
+        (left, right) =>
+          new Date(right.last_triggered_at).getTime() -
+          new Date(left.last_triggered_at).getTime()
+      )
+    })
+
+    if (
+      message.type === 'alert_new' &&
+      typeof Notification !== 'undefined' &&
+      Notification.permission === 'granted'
+    ) {
+      const preference = alertPreferencesRef.current.find(
+        item => item.alert_type === incoming.alert_type
+      )
+      if (preference?.browser_notification_enabled) {
+        const notification = new Notification(alertLabel(incoming.alert_type), {
+          body: `${incoming.device_name}: ${incoming.message}`,
+          tag: `smart-dorm-alert-${incoming.id}`
+        })
+        notification.onclick = () => {
+          window.focus()
+          selectDevice(messageDeviceId)
+          setActivePage('dashboard')
+          setAlertsOpen(false)
+          notification.close()
+        }
+      }
+    }
+  }, [selectDevice])
+
+  const applyLiveFirmwareUpdate = useCallback((update, messageDeviceId) => {
+    setFirmwareUpdates(current => ({
+      ...current,
+      [String(messageDeviceId)]: update
+    }))
+    if (update.state === 'SUCCESS' && update.installed_version) {
+      setDevices(current => current.map(device => (
+        String(device.id) === String(messageDeviceId)
+          ? { ...device, firmware_version: update.installed_version }
+          : device
+      )))
+    }
+  }, [])
+
   const websocketEnabled = Boolean(
     authenticated &&
     dashboardVisible &&
@@ -267,6 +342,8 @@ function App() {
     enabled: websocketEnabled,
     onReading: applyLiveReading,
     onDeviceStatus: applyLiveDeviceStatus,
+    onAlert: applyLiveAlert,
+    onFirmwareUpdate: applyLiveFirmwareUpdate,
     onUnauthorized: logout
   })
   const pollingInterval = pollingIntervalForConnection(connectionStatus)
@@ -356,6 +433,74 @@ function App() {
     setDeletingDevice(null)
   }, [clearDeviceData, selectedDeviceId])
 
+  const fetchAlerts = useCallback(async signal => {
+    const data = await apiRequest('/alerts?limit=200', { signal })
+    setAlerts(Array.isArray(data) ? data : [])
+  }, [])
+
+  const fetchAlertPreferences = useCallback(async (deviceId, signal) => {
+    if (!deviceId) {
+      setAlertPreferences([])
+      return
+    }
+    const data = await apiRequest(
+      `/devices/${deviceId}/alert-preferences`,
+      { signal }
+    )
+    setAlertPreferences(Array.isArray(data) ? data : [])
+  }, [])
+
+  const handleAcknowledgeAlert = useCallback(async alertId => {
+    const updated = await apiRequest(`/alerts/${alertId}/acknowledge`, {
+      method: 'POST'
+    })
+    setAlerts(current => current.map(item => (
+      item.id === updated.id ? updated : item
+    )))
+  }, [])
+
+  const handleMarkAllAlertsRead = useCallback(async () => {
+    await apiRequest('/alerts/read-all', { method: 'POST' })
+    const readAt = new Date().toISOString()
+    setAlerts(current => current.map(item => (
+      item.read_at ? item : { ...item, read_at: readAt }
+    )))
+  }, [])
+
+  const handleSaveAlertPreference = useCallback(async (alertType, values) => {
+    if (!selectedDeviceId) return null
+    const updated = await apiRequest(
+      `/devices/${selectedDeviceId}/alert-preferences/${alertType}`,
+      {
+        method: 'PUT',
+        body: JSON.stringify(values)
+      }
+    )
+    setAlertPreferences(current => current.map(item => (
+      item.id === updated.id ? updated : item
+    )))
+    return updated
+  }, [selectedDeviceId])
+
+  const handleBrowserNotificationPermission = useCallback(async () => {
+    if (typeof Notification === 'undefined') {
+      setNotificationPermission('unsupported')
+      return
+    }
+    if (Notification.permission === 'denied') {
+      setNotificationPermission('denied')
+      return
+    }
+    const permission = await Notification.requestPermission()
+    setNotificationPermission(permission)
+  }, [])
+
+  const handleOpenAlertDevice = useCallback(deviceId => {
+    selectDevice(deviceId)
+    setActivePage('dashboard')
+    setAlertsOpen(false)
+  }, [selectDevice])
+
   useEffect(() => {
     if (!authenticated || !dashboardVisible) return undefined
     onUnauthorized(logout)
@@ -400,6 +545,43 @@ function App() {
       onUnauthorized(null)
     }
   }, [authenticated, dashboardVisible, logout])
+
+  useEffect(() => {
+    if (!authenticated || !dashboardVisible) return undefined
+    const controller = new AbortController()
+    const load = () => fetchAlerts(controller.signal).catch(fetchError => {
+      if (!['aborted', 'session_expired', 'invalid_token'].includes(fetchError.code)) {
+        console.warn('Alert refresh failed:', getApiErrorMessage(fetchError))
+      }
+    })
+    load()
+    const interval = window.setInterval(load, 30_000)
+    return () => {
+      controller.abort()
+      window.clearInterval(interval)
+    }
+  }, [authenticated, dashboardVisible, fetchAlerts])
+
+  useEffect(() => {
+    if (!authenticated || !dashboardVisible) return undefined
+    const controller = new AbortController()
+    const load = window.setTimeout(() => {
+      fetchAlertPreferences(selectedDeviceId, controller.signal).catch(fetchError => {
+        if (!['aborted', 'session_expired', 'invalid_token'].includes(fetchError.code)) {
+          console.warn('Alert rule refresh failed:', getApiErrorMessage(fetchError))
+        }
+      })
+    }, 0)
+    return () => {
+      controller.abort()
+      window.clearTimeout(load)
+    }
+  }, [
+    authenticated,
+    dashboardVisible,
+    selectedDeviceId,
+    fetchAlertPreferences
+  ])
 
   useEffect(() => {
     if (!authenticated || !dashboardVisible || !selectedDeviceId) return undefined
@@ -482,6 +664,8 @@ function App() {
             reconnectAttempt={reconnectAttempt}
             backendStatus={backendStatus}
             onAddDevice={() => setAddDeviceOpen(true)}
+            unreadAlertCount={unreadAlertCount}
+            onOpenAlerts={() => setAlertsOpen(true)}
           />
 
           <AnimatePresence mode="wait">
@@ -534,6 +718,7 @@ function App() {
                 onEditDevice={setEditingDevice}
                 onDeviceAction={(device, action) => setDeviceAction({ device, action })}
                 onDeleteDevice={setDeletingDevice}
+                firmwareUpdates={firmwareUpdates}
               />
             )}
 
@@ -578,6 +763,19 @@ function App() {
         device={deletingDevice}
         onClose={() => setDeletingDevice(null)}
         onDelete={handleDeleteDevice}
+      />
+      <AlertsCenter
+        open={alertsOpen}
+        onClose={() => setAlertsOpen(false)}
+        alerts={alerts}
+        preferences={alertPreferences}
+        selectedDevice={selectedDevice}
+        notificationPermission={notificationPermission}
+        onRequestBrowserPermission={handleBrowserNotificationPermission}
+        onAcknowledge={handleAcknowledgeAlert}
+        onMarkAllRead={handleMarkAllAlertsRead}
+        onOpenDevice={handleOpenAlertDevice}
+        onSavePreference={handleSaveAlertPreference}
       />
     </div>
     </RouteTransition>
@@ -875,7 +1073,9 @@ function Topbar({
   connectionStatus,
   reconnectAttempt,
   backendStatus,
-  onAddDevice
+  onAddDevice,
+  unreadAlertCount,
+  onOpenAlerts
 }) {
   const hasSelectedDevice = Boolean(selectedDeviceId)
   const transport = getTransportStatus({
@@ -894,6 +1094,18 @@ function Topbar({
       </div>
 
       <div className="topbar-actions">
+        <button
+          type="button"
+          className="notification-bell"
+          onClick={onOpenAlerts}
+          aria-label={`${unreadAlertCount} unread alerts`}
+          title="Open alerts"
+        >
+          <span aria-hidden="true">!</span>
+          {unreadAlertCount > 0 && (
+            <strong>{Math.min(unreadAlertCount, 99)}</strong>
+          )}
+        </button>
         <div className={`transport-status ${transport.state}`} title={transport.detail}>
           <span />
           {transport.label}
@@ -1211,7 +1423,8 @@ function DevicesPage({
   onAddDevice,
   onEditDevice,
   onDeviceAction,
-  onDeleteDevice
+  onDeleteDevice,
+  firmwareUpdates
 }) {
   return (
     <PageContainer>
@@ -1260,7 +1473,19 @@ function DevicesPage({
                   <div><dt>Last seen</dt><dd>{formatLastSeen(device.last_seen)}</dd></div>
                   <div><dt>Wi-Fi signal</dt><dd>{formatWifiRssi(device.wifi_rssi)}</dd></div>
                   <div><dt>Uptime</dt><dd>{formatUptime(device.uptime_seconds)}</dd></div>
+                  <div><dt>Buffered</dt><dd>{device.buffered_reading_count ?? 0}</dd></div>
+                  <div><dt>Oldest queued</dt><dd>{
+                    device.oldest_buffered_age_seconds == null
+                      ? '—'
+                      : `${device.oldest_buffered_age_seconds}s`
+                  }</dd></div>
+                  <div><dt>Dropped</dt><dd>{device.dropped_reading_count ?? 0}</dd></div>
+                  <div><dt>Retry state</dt><dd>{device.retry_state || 'idle'}</dd></div>
                 </dl>
+                <FirmwareControls
+                  device={device}
+                  liveUpdate={firmwareUpdates[String(device.id)]}
+                />
               </div>
 
               <div className="device-card-actions">

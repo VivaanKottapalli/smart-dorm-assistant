@@ -3,6 +3,7 @@ import logging
 from typing import Literal
 
 from fastapi import APIRouter, Depends, Header, Query, status
+from pydantic import ValidationError
 from sqlalchemy.orm import Session
 
 from app.dependencies import get_current_user, get_db
@@ -14,6 +15,8 @@ from app.schemas import (
     ReadingSummary,
     SensorData,
     SensorReadingPublic,
+    TelemetryBatchRequest,
+    TelemetryBatchResponse,
 )
 from app.services.readings import (
     HISTORY_RANGES,
@@ -51,27 +54,135 @@ async def ingest(
     db: Session = Depends(get_db),
 ):
     device = authenticate_device(db, x_device_api_key or x_device_key)
-    reading = ingest_reading(db, device, data)
-    try:
-        await connection_manager.broadcast_reading(
-            device.id,
-            sensor_reading_message(reading, device),
-        )
-        await connection_manager.broadcast_device_status(
-            device.id,
-            online_status_message(device),
-        )
-    except Exception:
-        logger.exception(
-            "reading_broadcast_failed device_id=%s reading_id=%s",
-            device.id,
-            reading.id,
-        )
+    result = ingest_reading(db, device, data)
+    reading = result.reading
+    if result.created:
+        alert_events = []
+        try:
+            from app.services.alerts import evaluate_reading_alerts
+
+            alert_events = evaluate_reading_alerts(db, device, reading)
+        except Exception:
+            logger.exception(
+                "reading_alert_evaluation_failed device_id=%s reading_id=%s",
+                device.id,
+                reading.id,
+            )
+        try:
+            await connection_manager.broadcast_reading(
+                device.id,
+                sensor_reading_message(reading, device),
+            )
+            await connection_manager.broadcast_device_status(
+                device.id,
+                online_status_message(device),
+            )
+            if alert_events:
+                from app.services.alerts import broadcast_alert_events
+
+                await broadcast_alert_events(alert_events)
+        except Exception:
+            logger.exception(
+                "reading_broadcast_failed device_id=%s reading_id=%s",
+                device.id,
+                reading.id,
+            )
     return {
-        "status": "accepted",
+        "status": "accepted" if result.created else "duplicate",
         "reading_id": reading.id,
         "device_id": reading.device_id,
         "timestamp": reading.timestamp,
+    }
+
+
+@router.post(
+    "/api/device/telemetry/batch",
+    response_model=TelemetryBatchResponse,
+)
+async def ingest_batch(
+    payload: TelemetryBatchRequest,
+    x_device_api_key: str | None = Header(default=None, alias="X-Device-API-Key"),
+    x_device_key: str | None = Header(default=None, alias="X-Device-Key"),
+    db: Session = Depends(get_db),
+):
+    """Accept a small durable queue without failing valid neighbors."""
+    device = authenticate_device(db, x_device_api_key or x_device_key)
+    results = []
+    accepted = duplicates = rejected = 0
+    for index, raw in enumerate(payload.readings):
+        event_id = raw.get("event_id") if isinstance(raw, dict) else None
+        try:
+            data = SensorData.model_validate(raw)
+            result = ingest_reading(db, device, data)
+            item_status = "accepted" if result.created else "duplicate"
+            accepted += int(result.created)
+            duplicates += int(not result.created)
+            results.append({
+                "index": index,
+                "event_id": data.event_id,
+                "status": item_status,
+                "reading_id": result.reading.id,
+            })
+            if result.created:
+                alert_events = []
+                try:
+                    from app.services.alerts import evaluate_reading_alerts
+
+                    alert_events = evaluate_reading_alerts(
+                        db,
+                        device,
+                        result.reading,
+                    )
+                except Exception:
+                    logger.exception(
+                        "batch_alert_evaluation_failed device_id=%s reading_id=%s",
+                        device.id,
+                        result.reading.id,
+                    )
+                try:
+                    await connection_manager.broadcast_reading(
+                        device.id,
+                        sensor_reading_message(result.reading, device),
+                    )
+                    if alert_events:
+                        from app.services.alerts import broadcast_alert_events
+
+                        await broadcast_alert_events(alert_events)
+                except Exception:
+                    logger.exception(
+                        "batch_reading_broadcast_failed device_id=%s reading_id=%s",
+                        device.id,
+                        result.reading.id,
+                    )
+        except ValidationError as exc:
+            rejected += 1
+            results.append({
+                "index": index,
+                "event_id": event_id,
+                "status": "rejected",
+                "error": exc.errors(include_url=False)[0]["msg"],
+            })
+        except AppError as exc:
+            rejected += 1
+            results.append({
+                "index": index,
+                "event_id": event_id,
+                "status": "rejected",
+                "error": exc.message,
+            })
+    if accepted:
+        try:
+            await connection_manager.broadcast_device_status(
+                device.id,
+                online_status_message(device),
+            )
+        except Exception:
+            logger.exception("batch_status_broadcast_failed device_id=%s", device.id)
+    return {
+        "results": results,
+        "accepted": accepted,
+        "duplicates": duplicates,
+        "rejected": rejected,
     }
 
 

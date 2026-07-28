@@ -50,7 +50,8 @@ void DeviceStateStore::updateSensors(
   copyText(state_.limitingFactor, sizeof(state_.limitingFactor), limitingFactor);
   state_.lastSensorReadMs = readAtMs;
   const uint16_t nonSensorAlerts =
-      state_.activeAlerts & (ALERT_DEVICE_OFFLINE | ALERT_UPLOAD_FAILURE);
+      state_.activeAlerts &
+      (ALERT_DEVICE_OFFLINE | ALERT_UPLOAD_FAILURE | ALERT_REMOTE);
   state_.activeAlerts = nonSensorAlerts | sensorAlerts;
   xSemaphoreGive(mutex_);
 }
@@ -87,6 +88,47 @@ void DeviceStateStore::updateTelemetry(int32_t httpStatus, bool success,
     if (state_.consecutiveUploadFailures >= 3) {
       state_.activeAlerts |= ALERT_UPLOAD_FAILURE;
     }
+  }
+  xSemaphoreGive(mutex_);
+}
+
+void DeviceStateStore::updateQueueHealth(uint16_t bufferedCount,
+                                         uint32_t oldestAgeSeconds,
+                                         uint64_t droppedCount,
+                                         const char* retryState,
+                                         bool wallClockTrusted) {
+  if (xSemaphoreTake(mutex_, pdMS_TO_TICKS(20)) != pdTRUE) return;
+  state_.bufferedReadingCount = bufferedCount;
+  state_.oldestBufferedAgeSeconds = oldestAgeSeconds;
+  state_.droppedReadingCount = droppedCount;
+  state_.wallClockTrusted = wallClockTrusted;
+  copyText(state_.retryState, sizeof(state_.retryState), retryState);
+  xSemaphoreGive(mutex_);
+}
+
+void DeviceStateStore::updateOta(OtaState state, uint8_t progress,
+                                 const char* version, const char* message) {
+  if (xSemaphoreTake(mutex_, pdMS_TO_TICKS(20)) != pdTRUE) return;
+  state_.otaState = state;
+  state_.otaProgress = min<uint8_t>(progress, 100);
+  if (version != nullptr) {
+    copyText(state_.otaVersion, sizeof(state_.otaVersion), version);
+  }
+  if (message != nullptr) {
+    copyText(state_.otaMessage, sizeof(state_.otaMessage), message);
+  }
+  xSemaphoreGive(mutex_);
+}
+
+void DeviceStateStore::updateRemoteAlert(bool active, const char* message) {
+  if (xSemaphoreTake(mutex_, pdMS_TO_TICKS(20)) != pdTRUE) return;
+  if (active) {
+    state_.activeAlerts |= ALERT_REMOTE;
+    copyText(state_.remoteAlertMessage, sizeof(state_.remoteAlertMessage),
+             message == nullptr ? "Smart Dorm alert" : message);
+  } else {
+    state_.activeAlerts &= ~ALERT_REMOTE;
+    state_.remoteAlertMessage[0] = '\0';
   }
   xSemaphoreGive(mutex_);
 }

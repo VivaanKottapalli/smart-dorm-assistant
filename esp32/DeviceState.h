@@ -19,6 +19,18 @@ enum class ProvisioningState : uint8_t {
   CONNECTION_ERROR,
 };
 
+enum class OtaState : uint8_t {
+  IDLE,
+  CHECKING,
+  UPDATE_AVAILABLE,
+  DOWNLOADING,
+  VERIFYING,
+  INSTALLING,
+  REBOOTING,
+  SUCCESS,
+  FAILED,
+};
+
 enum AlertFlag : uint16_t {
   ALERT_NONE = 0,
   ALERT_HIGH_TEMPERATURE = 1U << 0,
@@ -27,6 +39,7 @@ enum AlertFlag : uint16_t {
   ALERT_LOW_LIGHT = 1U << 3,
   ALERT_DEVICE_OFFLINE = 1U << 4,
   ALERT_UPLOAD_FAILURE = 1U << 5,
+  ALERT_REMOTE = 1U << 6,
 };
 
 struct DeviceSnapshot {
@@ -50,6 +63,16 @@ struct DeviceSnapshot {
   uint32_t lastUploadSuccessMs = 0;
   uint32_t lastUploadAttemptMs = 0;
   uint16_t consecutiveUploadFailures = 0;
+  uint16_t bufferedReadingCount = 0;
+  uint32_t oldestBufferedAgeSeconds = 0;
+  uint64_t droppedReadingCount = 0;
+  char retryState[24] = "idle";
+  bool wallClockTrusted = false;
+  OtaState otaState = OtaState::IDLE;
+  uint8_t otaProgress = 0;
+  char otaVersion[20] = "--";
+  char otaMessage[40] = "No update pending";
+  char remoteAlertMessage[40] = "";
 
   uint32_t uptimeSeconds = 0;
   uint32_t lastSensorReadMs = 0;
@@ -74,6 +97,12 @@ class DeviceStateStore {
   void updateNetwork(WifiState state, int32_t rssi, const char* ipAddress,
                      uint32_t reconnectCount);
   void updateTelemetry(int32_t httpStatus, bool success, uint32_t attemptedAtMs);
+  void updateQueueHealth(uint16_t bufferedCount, uint32_t oldestAgeSeconds,
+                         uint64_t droppedCount, const char* retryState,
+                         bool wallClockTrusted);
+  void updateOta(OtaState state, uint8_t progress, const char* version,
+                 const char* message);
+  void updateRemoteAlert(bool active, const char* message = nullptr);
   void updateHeartbeat(uint32_t uptimeSeconds, uint32_t freeHeapBytes);
   void setProvisioning(ProvisioningState state, const char* setupSsid = nullptr);
   void setDeviceName(const char* deviceName);

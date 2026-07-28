@@ -9,7 +9,18 @@
 #include "DeviceState.h"
 #include "DisplayUi.h"
 #include "FirmwareConfig.h"
+#include "OtaManager.h"
+#include "TelemetryPolicy.h"
+#include "TelemetryQueue.h"
+#include "TimeKeeper.h"
 #include "secrets.h"
+
+#ifdef CONFIG_APP_ROLLBACK_ENABLE
+extern "C" bool verifyOta() {
+  return ESP.getFreeHeap() >= FirmwareConfig::OTA_MIN_FREE_HEAP_BYTES &&
+         ESP.getFlashChipSize() >= 4UL * 1024UL * 1024UL;
+}
+#endif
 
 namespace {
 Adafruit_SSD1306 display(FirmwareConfig::OLED_WIDTH,
@@ -17,6 +28,10 @@ Adafruit_SSD1306 display(FirmwareConfig::OLED_WIDTH,
                          FirmwareConfig::OLED_RESET_PIN);
 DHT dht(FirmwareConfig::DHT_PIN, DHT11);
 DisplayUi displayUi(display);
+TelemetryQueue telemetryQueue;
+TimeKeeper timeKeeper;
+OtaManager otaManager;
+bool telemetryQueueReady = false;
 
 float smoothedTemperatureC = NAN;
 float smoothedHumidity = NAN;
@@ -168,6 +183,7 @@ void networkTask(void*) {
   while (true) {
     const uint32_t nowMs = millis();
     if (WiFi.status() == WL_CONNECTED) {
+      timeKeeper.tick(true);
       const String ip = WiFi.localIP().toString();
       deviceState.updateNetwork(WifiState::CONNECTED, WiFi.RSSI(), ip.c_str(),
                                 reconnectCount);
@@ -198,29 +214,67 @@ void networkTask(void*) {
   }
 }
 
-bool uploadSnapshot(const DeviceSnapshot& snapshot, int32_t& responseCode) {
-  if (snapshot.wifiState != WifiState::CONNECTED ||
-      !snapshot.temperatureValid || !snapshot.humidityValid) {
+bool uploadRecord(const TelemetryRecord& record, const DeviceSnapshot& snapshot,
+                  const char* retryState, int32_t& responseCode) {
+  if (snapshot.wifiState != WifiState::CONNECTED) {
     responseCode = -1;
     return false;
   }
 
-  const float temperatureF =
-      snapshot.temperatureC * 9.0F / 5.0F + 32.0F;
-  // Preserve the backend contract: unavailable physical sensors remain zero in
-  // telemetry, while the UI keeps them explicitly unavailable.
-  const float payloadLight = snapshot.lightValid ? snapshot.lightLux : 0.0F;
-  const float payloadNoise = snapshot.noiseValid ? snapshot.noiseDb : 0.0F;
-  char json[420];
+  char eventId[40];
+  telemetryQueue.eventId(record, eventId, sizeof(eventId));
+  const bool recordTimeTrusted =
+      (record.flags & TELEMETRY_FLAG_TIME_TRUSTED) != 0;
+  char captureField[64] = "";
+  if (recordTimeTrusted) {
+    char capturedAt[24];
+    timeKeeper.iso8601(record.capturedEpochSeconds, capturedAt,
+                       sizeof(capturedAt));
+    snprintf(captureField, sizeof(captureField),
+             ",\"captured_at\":\"%s\"", capturedAt);
+  }
+
+  const size_t bufferedCount = telemetryQueueReady ? telemetryQueue.size() : 0;
+  const bool nowTrusted = timeKeeper.trusted();
+  const uint64_t nowEpoch = timeKeeper.epochSeconds();
+  const uint32_t oldestAge =
+      telemetryQueueReady
+          ? telemetryQueue.oldestAgeSeconds(millis(), nowEpoch, nowTrusted)
+          : 0;
+  char oldestField[64] = "";
+  uint64_t oldestEpoch = 0;
+  if (telemetryQueueReady &&
+      telemetryQueue.oldestTrustedTimestamp(oldestEpoch)) {
+    char oldestAt[24];
+    timeKeeper.iso8601(oldestEpoch, oldestAt, sizeof(oldestAt));
+    snprintf(oldestField, sizeof(oldestField),
+             ",\"oldest_buffered_at\":\"%s\"", oldestAt);
+  }
+
+  char json[960];
   const int length = snprintf(
       json, sizeof(json),
       "{\"temperature\":%.2f,\"humidity\":%.2f,\"light\":%.1f,"
       "\"noise\":%.1f,\"wifi_rssi\":%ld,\"uptime_seconds\":%lu,"
-      "\"firmware_version\":\"%s\"}",
-      temperatureF, snapshot.humidityPercent, payloadLight, payloadNoise,
-      static_cast<long>(snapshot.wifiRssi),
-      static_cast<unsigned long>(snapshot.uptimeSeconds),
-      FirmwareConfig::VERSION);
+      "\"firmware_version\":\"%s\",\"event_id\":\"%s\","
+      "\"device_sequence\":%llu,\"time_trusted\":%s,"
+      "\"schema_version\":%u,\"retry_count\":%u,"
+      "\"buffered_reading_count\":%u,"
+      "\"oldest_buffered_age_seconds\":%lu,"
+      "\"dropped_reading_count\":%llu,\"retry_state\":\"%s\"%s%s}",
+      record.temperatureF, record.humidityPercent, record.light, record.noise,
+      static_cast<long>(record.wifiRssi),
+      static_cast<unsigned long>(record.capturedUptimeMs / 1000UL),
+      FirmwareConfig::VERSION, eventId,
+      static_cast<unsigned long long>(record.sequence),
+      recordTimeTrusted ? "true" : "false",
+      static_cast<unsigned>(record.schemaVersion),
+      static_cast<unsigned>(record.retryCount),
+      static_cast<unsigned>(bufferedCount),
+      static_cast<unsigned long>(oldestAge),
+      static_cast<unsigned long long>(
+          telemetryQueueReady ? telemetryQueue.droppedCount() : 0),
+      retryState, captureField, oldestField);
   if (length <= 0 || static_cast<size_t>(length) >= sizeof(json)) {
     responseCode = -2;
     return false;
@@ -242,23 +296,158 @@ bool uploadSnapshot(const DeviceSnapshot& snapshot, int32_t& responseCode) {
 void telemetryTask(void*) {
   TickType_t lastWake = xTaskGetTickCount();
   uint32_t lastStackReportMs = 0;
+  uint32_t nextAttemptMs = 0;
+  uint16_t failureCount = 0;
+  bool authenticationPaused = false;
+
   while (true) {
     DeviceSnapshot snapshot;
     if (deviceState.snapshot(snapshot)) {
+      const uint32_t nowMs = millis();
+      const bool due =
+          static_cast<int32_t>(nowMs - nextAttemptMs) >= 0;
+      const bool connected =
+          snapshot.wifiState == WifiState::CONNECTED &&
+          !otaManager.inProgress();
+      if (authenticationPaused && due) authenticationPaused = false;
+
+      bool attemptedUpload = false;
+      bool uploadedSuccessfully = false;
       int32_t responseCode = -1;
-      bool success = false;
-      for (uint8_t attempt = 0;
-           attempt < FirmwareConfig::MAX_UPLOAD_ATTEMPTS; ++attempt) {
-        success = uploadSnapshot(snapshot, responseCode);
-        if (success || responseCode == 401 || responseCode == 403) break;
-        if (attempt + 1 < FirmwareConfig::MAX_UPLOAD_ATTEMPTS) {
-          vTaskDelay(pdMS_TO_TICKS(500UL << attempt));
+      const size_t queueBefore =
+          telemetryQueueReady ? telemetryQueue.size() : 0;
+
+      TelemetryRecord current;
+      bool currentValid = snapshot.temperatureValid && snapshot.humidityValid;
+      if (currentValid) {
+        const float temperatureF =
+            snapshot.temperatureC * 9.0F / 5.0F + 32.0F;
+        current = telemetryQueue.createRecord(
+            temperatureF, snapshot.humidityPercent,
+            snapshot.lightValid ? snapshot.lightLux : 0.0F,
+            snapshot.noiseValid ? snapshot.noiseDb : 0.0F, snapshot.wifiRssi,
+            nowMs, timeKeeper.epochSeconds(), timeKeeper.trusted());
+      }
+
+      // The normal path sends a current reading directly when no backlog
+      // exists. Any queued data always takes precedence afterward.
+      if (currentValid && queueBefore == 0 && connected && due &&
+          !authenticationPaused) {
+        attemptedUpload = true;
+        uploadedSuccessfully =
+            uploadRecord(current, snapshot, "idle", responseCode);
+        const auto disposition =
+            TelemetryPolicy::classifyHttpStatus(responseCode);
+        if (disposition == TelemetryPolicy::UploadDisposition::SUCCESS) {
+          failureCount = 0;
+          nextAttemptMs = nowMs + FirmwareConfig::UPLOAD_INTERVAL_MS;
+        } else if (
+            disposition ==
+            TelemetryPolicy::UploadDisposition::AUTHENTICATION_PAUSE) {
+          if (telemetryQueueReady && !telemetryQueue.enqueue(current)) {
+            telemetryQueue.noteDrop();
+          }
+          authenticationPaused = true;
+          ++failureCount;
+          nextAttemptMs =
+              nowMs + FirmwareConfig::AUTHENTICATION_RECHECK_MS;
+        } else if (
+            disposition == TelemetryPolicy::UploadDisposition::RETRYABLE) {
+          if (telemetryQueueReady && !telemetryQueue.enqueue(current)) {
+            telemetryQueue.noteDrop();
+          }
+          ++failureCount;
+          nextAttemptMs = nowMs + TelemetryPolicy::exponentialBackoffMs(
+                                      failureCount,
+                                      FirmwareConfig::RETRY_INITIAL_BACKOFF_MS,
+                                      FirmwareConfig::RETRY_MAX_BACKOFF_MS,
+                                      esp_random() % 1000UL);
+        } else {
+          // A permanent 4xx means retrying the same invalid record cannot
+          // succeed. Count the loss and keep the device responsive.
+          if (telemetryQueueReady) telemetryQueue.noteDrop();
+          ++failureCount;
+          nextAttemptMs = nowMs + FirmwareConfig::UPLOAD_INTERVAL_MS;
+        }
+      } else if (currentValid) {
+        if (!telemetryQueueReady || !telemetryQueue.enqueue(current)) {
+          if (telemetryQueueReady) telemetryQueue.noteDrop();
         }
       }
-      deviceState.updateTelemetry(responseCode, success, millis());
+
+      // Do not retry a just-failed live reading in the same cycle. Existing
+      // backlog is drained oldest-first with bounded, paced requests.
+      if (!attemptedUpload && connected && due && !authenticationPaused &&
+          telemetryQueueReady) {
+        for (uint8_t drained = 0;
+             drained < FirmwareConfig::QUEUE_DRAIN_PER_CYCLE; ++drained) {
+          TelemetryRecord queued;
+          if (!telemetryQueue.peek(queued)) break;
+          attemptedUpload = true;
+          responseCode =
+              -1;
+          const bool success =
+              uploadRecord(queued, snapshot, "draining", responseCode);
+          const auto disposition =
+              TelemetryPolicy::classifyHttpStatus(responseCode);
+          if (success ||
+              disposition == TelemetryPolicy::UploadDisposition::SUCCESS) {
+            if (!telemetryQueue.acknowledge(queued.sequence)) break;
+            uploadedSuccessfully = true;
+            failureCount = 0;
+            vTaskDelay(pdMS_TO_TICKS(FirmwareConfig::QUEUE_DRAIN_PACE_MS));
+            continue;
+          }
+          uploadedSuccessfully = false;
+          if (disposition ==
+              TelemetryPolicy::UploadDisposition::AUTHENTICATION_PAUSE) {
+            telemetryQueue.incrementRetry(queued.sequence);
+            authenticationPaused = true;
+            ++failureCount;
+            nextAttemptMs =
+                nowMs + FirmwareConfig::AUTHENTICATION_RECHECK_MS;
+          } else if (disposition ==
+                     TelemetryPolicy::UploadDisposition::RETRYABLE) {
+            telemetryQueue.incrementRetry(queued.sequence);
+            ++failureCount;
+            nextAttemptMs = nowMs + TelemetryPolicy::exponentialBackoffMs(
+                                        failureCount,
+                                        FirmwareConfig::RETRY_INITIAL_BACKOFF_MS,
+                                        FirmwareConfig::RETRY_MAX_BACKOFF_MS,
+                                        esp_random() % 1000UL);
+          } else {
+            telemetryQueue.discard(queued.sequence);
+            ++failureCount;
+            nextAttemptMs = nowMs + FirmwareConfig::UPLOAD_INTERVAL_MS;
+          }
+          break;
+        }
+      }
+
+      if (attemptedUpload) {
+        deviceState.updateTelemetry(responseCode, uploadedSuccessfully, nowMs);
+      }
+      const size_t queueAfter =
+          telemetryQueueReady ? telemetryQueue.size() : 0;
+      const char* retryState =
+          authenticationPaused ? "authentication_paused"
+          : !connected         ? "offline"
+          : queueAfter > 0     ? "backoff"
+                               : "idle";
+      deviceState.updateQueueHealth(
+          static_cast<uint16_t>(min<size_t>(queueAfter, UINT16_MAX)),
+          telemetryQueueReady
+              ? telemetryQueue.oldestAgeSeconds(
+                    nowMs, timeKeeper.epochSeconds(), timeKeeper.trusted())
+              : 0,
+          telemetryQueueReady ? telemetryQueue.droppedCount() : 0, retryState,
+          timeKeeper.trusted());
       if (FirmwareConfig::DEBUG_LOGGING) {
-        Serial.printf("[upload] status=%ld success=%d\n",
-                      static_cast<long>(responseCode), success);
+        Serial.printf(
+            "[upload] status=%ld success=%d queued=%u retry=%s time=%s\n",
+            static_cast<long>(responseCode), uploadedSuccessfully,
+            static_cast<unsigned>(queueAfter), retryState,
+            timeKeeper.trusted() ? "trusted" : "uptime");
       }
     }
     debugTaskStack("telemetry", lastStackReportMs);
@@ -303,6 +492,19 @@ void heartbeatTask(void*) {
     vTaskDelayUntil(&lastWake, pdMS_TO_TICKS(1000));
   }
 }
+
+void otaTask(void*) {
+  TickType_t lastWake = xTaskGetTickCount();
+  uint32_t lastStackReportMs = 0;
+  while (true) {
+    DeviceSnapshot snapshot;
+    if (deviceState.snapshot(snapshot)) {
+      otaManager.tick(snapshot);
+    }
+    debugTaskStack("ota", lastStackReportMs);
+    vTaskDelayUntil(&lastWake, pdMS_TO_TICKS(1000));
+  }
+}
 }  // namespace
 
 void setup() {
@@ -312,6 +514,17 @@ void setup() {
   if (!deviceState.begin()) {
     Serial.println("[fatal] state synchronization initialization failed");
     while (true) vTaskDelay(pdMS_TO_TICKS(1000));
+  }
+  telemetryQueueReady = telemetryQueue.begin();
+  if (!telemetryQueueReady) {
+    Serial.println(
+        "[storage] LittleFS telemetry queue unavailable; live upload continues");
+  } else {
+    Serial.printf("[storage] telemetry queue ready with %u buffered readings\n",
+                  static_cast<unsigned>(telemetryQueue.size()));
+  }
+  if (!otaManager.begin()) {
+    Serial.println("[ota] persistent result tracking unavailable; OTA disabled");
   }
   buttonEventQueue = xQueueCreate(8, sizeof(ButtonEvent));
   if (buttonEventQueue == nullptr) {
@@ -337,6 +550,8 @@ void setup() {
   xTaskCreatePinnedToCore(heartbeatTask, "heartbeat",
                           FirmwareConfig::HEARTBEAT_TASK_STACK, nullptr, 1,
                           nullptr, 1);
+  xTaskCreatePinnedToCore(otaTask, "ota", FirmwareConfig::OTA_TASK_STACK,
+                          nullptr, 1, nullptr, 0);
 }
 
 void loop() {

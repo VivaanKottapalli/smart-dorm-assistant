@@ -105,6 +105,16 @@ void DisplayUi::tick(const DeviceSnapshot& snapshot, uint32_t nowMs) {
     setScreen(ScreenId::HOME, nowMs, false);
   }
 
+  const bool otaActive =
+      snapshot.otaState == OtaState::DOWNLOADING ||
+      snapshot.otaState == OtaState::VERIFYING ||
+      snapshot.otaState == OtaState::INSTALLING ||
+      snapshot.otaState == OtaState::REBOOTING;
+  if (otaActive && screen_ != ScreenId::BOOT && screen_ != ScreenId::OTA) {
+    previousScreen_ = screen_;
+    setScreen(ScreenId::OTA, nowMs, false);
+  }
+
   const uint16_t newHighPriorityAlerts =
       snapshot.activeAlerts & ~previousAlerts_;
   if (newHighPriorityAlerts != 0 && screen_ != ScreenId::BOOT &&
@@ -179,13 +189,15 @@ void DisplayUi::advanceScreen(int8_t direction,
 
 bool DisplayUi::isRotationLocked(const DeviceSnapshot& snapshot) const {
   return screen_ == ScreenId::BOOT || screen_ == ScreenId::SETUP ||
-         screen_ == ScreenId::ACTION_MENU || alertInterruptUntilMs_ != 0 ||
+         screen_ == ScreenId::ACTION_MENU || screen_ == ScreenId::OTA ||
+         alertInterruptUntilMs_ != 0 ||
          snapshot.provisioningState != ProvisioningState::CONFIGURED;
 }
 
 bool DisplayUi::needsDynamicRefresh(const DeviceSnapshot&) const {
   return screen_ == ScreenId::BOOT || screen_ == ScreenId::DEVICE ||
-         screen_ == ScreenId::SETUP || alertInterruptUntilMs_ != 0;
+         screen_ == ScreenId::SETUP || screen_ == ScreenId::OTA ||
+         alertInterruptUntilMs_ != 0;
 }
 
 void DisplayUi::render(const DeviceSnapshot& snapshot, uint32_t nowMs) {
@@ -218,6 +230,9 @@ void DisplayUi::render(const DeviceSnapshot& snapshot, uint32_t nowMs) {
       break;
     case ScreenId::ACTION_MENU:
       renderActionMenu(snapshot, nowMs);
+      break;
+    case ScreenId::OTA:
+      renderOta(snapshot, nowMs);
       break;
   }
 
@@ -352,10 +367,7 @@ void DisplayUi::renderScore(const DeviceSnapshot& snapshot, uint32_t) {
 
 void DisplayUi::renderDevice(const DeviceSnapshot& snapshot, uint32_t nowMs) {
   drawHeader("DEVICE", snapshot);
-  char duration[18];
-  char age[18];
-  formatDuration(snapshot.uptimeSeconds, duration, sizeof(duration));
-  formatAge(snapshot.lastUploadSuccessMs, nowMs, age, sizeof(age));
+  (void)nowMs;
 
   display_.setCursor(0, 15);
   display_.print(snapshot.wifiState == WifiState::CONNECTED ? F("WiFi ONLINE")
@@ -368,21 +380,24 @@ void DisplayUi::renderDevice(const DeviceSnapshot& snapshot, uint32_t nowMs) {
     if (i < bars) display_.fillRect(104 + i * 5, 22 - height, 3, height, SSD1306_WHITE);
   }
   display_.setCursor(0, 27);
-  display_.print(F("IP "));
-  printTruncated(18, 27, snapshot.ipAddress, 16);
+  display_.print(F("QUEUE "));
+  display_.print(snapshot.bufferedReadingCount);
+  display_.print(F(" / "));
+  display_.print(snapshot.oldestBufferedAgeSeconds);
+  display_.print(F("s"));
   display_.setCursor(0, 37);
-  display_.print(F("UP "));
-  display_.print(duration);
+  display_.print(F("DROP "));
+  display_.print(static_cast<unsigned long>(snapshot.droppedReadingCount));
   display_.setCursor(0, 47);
-  display_.print(F("SYNC "));
-  display_.print(age);
+  display_.print(F("RETRY "));
+  printTruncated(36, 47, snapshot.retryState, 15);
   display_.setCursor(0, 57);
   display_.print(F("FW "));
   printTruncated(18, 57, FirmwareConfig::VERSION, 17);
 }
 
 void DisplayUi::renderAlerts(const DeviceSnapshot& snapshot, uint32_t nowMs) {
-  const bool blinkOn = ((nowMs / 750) % 2) == 0;
+  (void)nowMs;
   display_.fillRect(0, 0, 128, 13, SSD1306_WHITE);
   display_.setTextColor(SSD1306_BLACK);
   display_.setCursor(3, 3);
@@ -398,19 +413,59 @@ void DisplayUi::renderAlerts(const DeviceSnapshot& snapshot, uint32_t nowMs) {
     return;
   }
 
-  const uint16_t flags[] = {ALERT_HIGH_TEMPERATURE, ALERT_HIGH_HUMIDITY,
+  const uint16_t flags[] = {ALERT_REMOTE, ALERT_HIGH_TEMPERATURE,
+                            ALERT_HIGH_HUMIDITY,
                             ALERT_EXCESSIVE_NOISE, ALERT_LOW_LIGHT,
                             ALERT_DEVICE_OFFLINE, ALERT_UPLOAD_FAILURE};
   uint8_t row = 0;
   for (uint16_t flag : flags) {
     if ((snapshot.activeAlerts & flag) == 0 || row >= 4) continue;
-    if (blinkOn || row > 0) {
-      display_.setCursor(2, 17 + row * 11);
-      display_.print(row == 0 ? F("! ") : F("- "));
+    display_.setCursor(2, 17 + row * 11);
+    display_.print(row == 0 ? F("! ") : F("- "));
+    if (flag == ALERT_REMOTE) {
+      printTruncated(14, 17 + row * 11, snapshot.remoteAlertMessage, 18);
+    } else {
       display_.print(alertText(flag));
     }
     ++row;
   }
+}
+
+void DisplayUi::renderOta(const DeviceSnapshot& snapshot, uint32_t) {
+  display_.fillRect(0, 0, 128, 13, SSD1306_WHITE);
+  display_.setTextColor(SSD1306_BLACK);
+  display_.setCursor(3, 3);
+  display_.print(F("FIRMWARE UPDATE"));
+  display_.setTextColor(SSD1306_WHITE);
+  display_.setCursor(0, 18);
+  display_.print(F("TARGET "));
+  printTruncated(42, 18, snapshot.otaVersion, 13);
+  display_.setCursor(0, 30);
+  printTruncated(0, 30, snapshot.otaMessage, 21);
+  drawProgressBar(0, 44, 128, 10, snapshot.otaProgress);
+  display_.setCursor(0, 57);
+  switch (snapshot.otaState) {
+    case OtaState::DOWNLOADING:
+      display_.print(F("Downloading "));
+      break;
+    case OtaState::VERIFYING:
+      display_.print(F("Verifying SHA "));
+      break;
+    case OtaState::INSTALLING:
+      display_.print(F("Installing "));
+      break;
+    case OtaState::REBOOTING:
+      display_.print(F("Rebooting "));
+      break;
+    case OtaState::FAILED:
+      display_.print(F("Stopped safely "));
+      break;
+    default:
+      display_.print(F("Preparing "));
+      break;
+  }
+  display_.print(snapshot.otaProgress);
+  display_.print(F("%"));
 }
 
 void DisplayUi::renderSetup(const DeviceSnapshot& snapshot, uint32_t nowMs) {
@@ -597,6 +652,8 @@ const char* DisplayUi::alertText(uint16_t alert) const {
       return "Device offline";
     case ALERT_UPLOAD_FAILURE:
       return "Upload failure";
+    case ALERT_REMOTE:
+      return "Smart Dorm alert";
     default:
       return "Unknown warning";
   }

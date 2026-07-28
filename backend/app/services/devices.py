@@ -49,6 +49,11 @@ def create_owned_device(db: Session, user: User, data: DeviceCreate) -> tuple[De
         db.rollback()
         raise
     db.refresh(device)
+    # Imported lazily to avoid coupling the device ownership service to the
+    # alert evaluator during module initialization.
+    from app.services.alerts import ensure_alert_preferences
+
+    ensure_alert_preferences(db, device)
     return device, raw_key
 
 

@@ -49,6 +49,14 @@ class DevicePublic(BaseModel):
     last_seen: datetime | None
     wifi_rssi: int | None
     uptime_seconds: int | None
+    hardware_model: str
+    expected_reporting_interval_seconds: int
+    buffered_reading_count: int
+    oldest_buffered_at: datetime | None
+    oldest_buffered_age_seconds: int | None
+    dropped_reading_count: int
+    last_upload_success_at: datetime | None
+    retry_state: str
     created_at: datetime
     updated_at: datetime
 

@@ -120,7 +120,7 @@ app/
   dependencies.py    database and current-user dependencies
   security.py        password, JWT, and device-key primitives
   exceptions.py      normalized API errors
-  models/            User, Device, SensorReading
+  models/            Users, devices, readings, alerts, firmware releases/updates
   schemas/           auth, device, and reading contracts
   routers/           HTTP endpoints
   services/          transactions and business rules
@@ -178,6 +178,8 @@ device ID and rerun the upgrade.
   authentication and ownership checks.
 - `WS /ws/devices/{id}` streams committed readings only to authorized
   subscribers for that device.
+- `POST /api/device/telemetry/batch` ingests up to 25 device-authenticated,
+  idempotent buffered readings and reports each result independently.
 
 `from` and `to` accept ISO-8601 timestamps. Every route verifies ownership
 before querying and no history route returns an unlimited result set.
@@ -195,6 +197,24 @@ both paths.
 
 The Phase 4 connection manager is process-local. Run one backend worker for live
 broadcasting; a future multi-instance deployment will need shared pub/sub.
+
+## Alerts and firmware updates
+
+The authenticated dashboard includes a live alert bell/panel, unread state,
+active/resolved filters, acknowledgement, per-device thresholds, duration,
+cooldown, hysteresis, and explicit opt-in browser notifications. Browser
+notifications work while the page is open; no service-worker background push
+is claimed.
+
+Device cards show the installed/current release, release notes, availability,
+update confirmation, state/progress, failures, and the last attempt. Firmware
+files are registered only by the trusted local CLI. Owners approve an update;
+the device then downloads only its approved release using device-key
+authentication and reports validated state transitions.
+
+Operational details, default alert rules, release commands, recovery, and
+security limitations are in
+[`backend/OPERATIONS.md`](backend/OPERATIONS.md).
 
 ## Error responses
 
@@ -226,9 +246,11 @@ Human routes use `Authorization: Bearer <JWT>`. ESP32 ingestion uses only
 `X-Device-API-Key`; it does not use a human JWT. The legacy `/ingest` route and
 `X-Device-Key` header remain available for already-flashed devices.
 
-The ESP32 now runs sensor collection, Wi-Fi maintenance, telemetry, OLED
-rendering, buttons, and heartbeat tracking as independent FreeRTOS tasks. Its
+The ESP32 now runs sensor collection, Wi-Fi maintenance, persistent telemetry,
+secure OTA, OLED rendering, buttons, and heartbeat tracking as independent
+FreeRTOS tasks. Its
 monochrome SSD1306 UI includes Boot, Home, Environment, Score, Device, Alerts,
 Setup, and Quick Actions screens. See [`esp32/README.md`](esp32/README.md) for
-the screen mockups, state ownership, controls, configuration, build command,
-and physical verification checklist.
+the queue format and loss policy, retry/idempotency behavior, OTA partition and
+recovery design, screen mockups, configuration, build command, and physical
+verification checklist.

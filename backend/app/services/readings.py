@@ -1,9 +1,10 @@
-from datetime import datetime, timedelta
+from dataclasses import dataclass
+from datetime import datetime, timedelta, timezone
 import logging
 from typing import Literal
 
 from sqlalchemy import func
-from sqlalchemy.exc import SQLAlchemyError
+from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 from sqlalchemy.orm import Query, Session
 
 from app.exceptions import AppError
@@ -21,6 +22,14 @@ HISTORY_RANGES = {
     "7d": timedelta(days=7),
     "30d": timedelta(days=30),
 }
+EARLIEST_TRUSTED_CAPTURE = datetime(2020, 1, 1, tzinfo=timezone.utc)
+MAX_CAPTURE_CLOCK_SKEW = timedelta(minutes=5)
+
+
+@dataclass(frozen=True)
+class IngestionResult:
+    reading: SensorReading
+    created: bool
 
 
 def authenticate_device(db: Session, supplied_key: str | None) -> Device:
@@ -37,27 +46,117 @@ def authenticate_device(db: Session, supplied_key: str | None) -> Device:
     return device
 
 
-def ingest_reading(db: Session, device: Device, data: SensorData) -> SensorReading:
-    now = utc_now()
-    reading = SensorReading(
-        **data.model_dump(exclude={"firmware_version"}),
-        device_id=device.id,
-        timestamp=now,
-    )
+def _utc(value: datetime) -> datetime:
+    if value.tzinfo is None:
+        return value.replace(tzinfo=timezone.utc)
+    return value.astimezone(timezone.utc)
+
+
+def _reading_timestamp(data: SensorData, now: datetime) -> datetime:
+    if not data.time_trusted:
+        return now
+    captured_at = _utc(data.captured_at)
+    if captured_at < EARLIEST_TRUSTED_CAPTURE:
+        raise AppError(
+            422,
+            "INVALID_CAPTURE_TIMESTAMP",
+            "Trusted capture timestamps must be from 2020 or later.",
+        )
+    if captured_at > now + MAX_CAPTURE_CLOCK_SKEW:
+        raise AppError(
+            422,
+            "INVALID_CAPTURE_TIMESTAMP",
+            "Capture timestamps cannot be in the future.",
+        )
+    return captured_at
+
+
+def _update_device_telemetry(device: Device, data: SensorData, now: datetime) -> None:
     device.last_seen = now
+    device.last_upload_success_at = now
     device.wifi_rssi = data.wifi_rssi
     device.uptime_seconds = data.uptime_seconds
     if data.firmware_version is not None:
         device.firmware_version = data.firmware_version
+    if data.buffered_reading_count is not None:
+        device.buffered_reading_count = data.buffered_reading_count
+        if data.oldest_buffered_at is None:
+            device.oldest_buffered_at = None
+    if data.oldest_buffered_at is not None:
+        oldest = _utc(data.oldest_buffered_at)
+        device.oldest_buffered_at = oldest if oldest <= now else None
+    elif data.buffered_reading_count == 0:
+        device.oldest_buffered_at = None
+    if data.oldest_buffered_age_seconds is not None:
+        device.oldest_buffered_age_seconds = data.oldest_buffered_age_seconds
+    elif data.buffered_reading_count == 0:
+        device.oldest_buffered_age_seconds = None
+    if data.dropped_reading_count is not None:
+        device.dropped_reading_count = data.dropped_reading_count
+    if data.retry_state is not None:
+        device.retry_state = data.retry_state
+
+
+def ingest_reading(db: Session, device: Device, data: SensorData) -> IngestionResult:
+    now = utc_now()
+    if data.event_id is not None:
+        existing = (
+            db.query(SensorReading)
+            .filter(
+                SensorReading.device_id == device.id,
+                SensorReading.event_id == data.event_id,
+            )
+            .one_or_none()
+        )
+        if existing is not None:
+            _update_device_telemetry(device, data, now)
+            db.commit()
+            return IngestionResult(existing, False)
+
+    reading = SensorReading(
+        **data.model_dump(
+            include={
+                "temperature",
+                "humidity",
+                "light",
+                "noise",
+                "wifi_rssi",
+                "uptime_seconds",
+                "event_id",
+                "device_sequence",
+                "captured_at",
+                "time_trusted",
+                "schema_version",
+                "retry_count",
+            }
+        ),
+        device_id=device.id,
+        timestamp=_reading_timestamp(data, now),
+    )
+    _update_device_telemetry(device, data, now)
     db.add(reading)
     try:
         db.commit()
+    except IntegrityError:
+        db.rollback()
+        if data.event_id is not None:
+            existing = (
+                db.query(SensorReading)
+                .filter(
+                    SensorReading.device_id == device.id,
+                    SensorReading.event_id == data.event_id,
+                )
+                .one_or_none()
+            )
+            if existing is not None:
+                return IngestionResult(existing, False)
+        raise
     except SQLAlchemyError:
         db.rollback()
         raise
     db.refresh(reading)
     logger.debug("device_ingestion_succeeded device_id=%s", device.id)
-    return reading
+    return IngestionResult(reading, True)
 
 
 def _validate_range(from_time: datetime | None, to_time: datetime | None) -> None:

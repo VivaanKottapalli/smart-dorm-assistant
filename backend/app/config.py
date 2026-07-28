@@ -1,11 +1,13 @@
 from dataclasses import dataclass
 from functools import lru_cache
 import os
+from pathlib import Path
 
 from dotenv import load_dotenv
 
 
 load_dotenv()
+BACKEND_ROOT = Path(__file__).resolve().parents[1]
 
 
 def _required(name: str) -> str:
@@ -17,6 +19,13 @@ def _required(name: str) -> str:
 
 def _origins(value: str) -> tuple[str, ...]:
     return tuple(origin.strip() for origin in value.split(",") if origin.strip())
+
+
+def _path(value: str) -> Path:
+    path = Path(value)
+    if not path.is_absolute():
+        path = BACKEND_ROOT / path
+    return path.resolve()
 
 
 @dataclass(frozen=True)
@@ -31,6 +40,10 @@ class Settings:
     websocket_ticket_seconds: int
     websocket_heartbeat_seconds: int
     websocket_stale_seconds: int
+    alert_offline_scan_seconds: int
+    firmware_storage_dir: Path
+    firmware_max_bytes: int
+    firmware_check_interval_seconds: int
     log_level: str
 
 
@@ -56,6 +69,16 @@ def get_settings() -> Settings:
             os.getenv("WEBSOCKET_HEARTBEAT_SECONDS", "25")
         ),
         websocket_stale_seconds=int(os.getenv("WEBSOCKET_STALE_SECONDS", "60")),
+        alert_offline_scan_seconds=int(
+            os.getenv("ALERT_OFFLINE_SCAN_SECONDS", "15")
+        ),
+        firmware_storage_dir=_path(
+            os.getenv("FIRMWARE_STORAGE_DIR", "firmware_releases")
+        ),
+        firmware_max_bytes=int(os.getenv("FIRMWARE_MAX_BYTES", "1900000")),
+        firmware_check_interval_seconds=int(
+            os.getenv("FIRMWARE_CHECK_INTERVAL_SECONDS", "15")
+        ),
         log_level=os.getenv("LOG_LEVEL", "INFO").upper(),
     )
     if environment == "production":
@@ -74,6 +97,14 @@ def get_settings() -> Settings:
     if settings.websocket_stale_seconds <= settings.websocket_heartbeat_seconds:
         raise RuntimeError(
             "WEBSOCKET_STALE_SECONDS must be greater than WEBSOCKET_HEARTBEAT_SECONDS."
+        )
+    if settings.alert_offline_scan_seconds <= 0:
+        raise RuntimeError("ALERT_OFFLINE_SCAN_SECONDS must be greater than zero.")
+    if settings.firmware_max_bytes <= 0:
+        raise RuntimeError("FIRMWARE_MAX_BYTES must be greater than zero.")
+    if settings.firmware_check_interval_seconds <= 0:
+        raise RuntimeError(
+            "FIRMWARE_CHECK_INTERVAL_SECONDS must be greater than zero."
         )
     return settings
 
