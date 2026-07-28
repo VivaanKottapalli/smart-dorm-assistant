@@ -225,3 +225,10 @@ commit Wi-Fi credentials or the device key.
 Human routes use `Authorization: Bearer <JWT>`. ESP32 ingestion uses only
 `X-Device-API-Key`; it does not use a human JWT. The legacy `/ingest` route and
 `X-Device-Key` header remain available for already-flashed devices.
+
+The ESP32 now runs sensor collection, Wi-Fi maintenance, telemetry, OLED
+rendering, buttons, and heartbeat tracking as independent FreeRTOS tasks. Its
+monochrome SSD1306 UI includes Boot, Home, Environment, Score, Device, Alerts,
+Setup, and Quick Actions screens. See [`esp32/README.md`](esp32/README.md) for
+the screen mockups, state ownership, controls, configuration, build command,
+and physical verification checklist.
