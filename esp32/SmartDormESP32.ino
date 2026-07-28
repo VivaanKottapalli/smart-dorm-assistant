@@ -4,6 +4,7 @@
 #include <Adafruit_GFX.h>
 #include <Adafruit_SSD1306.h>
 #include <DHT.h>
+#include "secrets.h"
 
 #define SCREEN_WIDTH 128
 #define SCREEN_HEIGHT 64
@@ -14,12 +15,6 @@
 
 Adafruit_SSD1306 display(SCREEN_WIDTH, SCREEN_HEIGHT, &Wire, OLED_RESET);
 DHT dht(DHTPIN, DHTTYPE);
-
-// Replace these
-const char* ssid = "YOUR_WIFI_SSID";
-const char* password = "YOUR_WIFI_PASSWORD";
-
-const char* serverUrl = "http://<BACKEND_IP>:8000/sensor-data";
 
 void showMessage(const String& line1, const String& line2 = "") {
   display.clearDisplay();
@@ -121,6 +116,7 @@ void loop() {
 
     http.begin(serverUrl);
     http.addHeader("Content-Type", "application/json");
+    http.addHeader("X-Device-API-Key", deviceApiKey);
 
     String json =
       "{\"temperature\":" + String(temperatureF, 2) +

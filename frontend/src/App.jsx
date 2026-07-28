@@ -1,5 +1,24 @@
-import { useEffect, useMemo, useState } from 'react'
+import { useCallback, useEffect, useMemo, useState } from 'react'
+import { AnimatePresence, motion } from 'framer-motion'
 import './App.css'
+import {
+  apiRequest,
+  getApiErrorMessage,
+  onUnauthorized,
+  TOKEN_KEY,
+  USER_KEY
+} from './api'
+import LandingPage from './pages/LandingPage'
+import { Redirect } from './navigation'
+import { useRouter } from './navigation-context'
+import { usePointerGlow } from './hooks/usePointerGlow'
+import { useReducedMotion } from './hooks/useReducedMotion'
+import {
+  AddDeviceModal,
+  DeleteDeviceModal,
+  DeviceKeyModal,
+  RenameDeviceModal
+} from './components/DeviceOnboarding'
 
 import {
   LineChart,
@@ -11,32 +30,27 @@ import {
   ResponsiveContainer
 } from 'recharts'
 
-const API_BASE_URL = 'http://127.0.0.1:8000'
-
-const DEVICES = [
-  {
-    id: 'dorm-main',
-    name: "Dorm Environment Monitor",
-    location: 'Demo Location',
-    type: 'ESP32 Environment Monitor',
-    real: true
-  },
-  {
-    id: 'desk-demo',
-    name: 'Study Desk Sensor',
-    location: 'Demo Device',
-    type: 'ESP32 Focus Monitor',
-    real: false
-  }
-]
-
 function App() {
+  const { navigate, pathname } = useRouter()
+  usePointerGlow()
+  const dashboardVisible = pathname === '/dashboard'
   const [authenticated, setAuthenticated] = useState(
-    localStorage.getItem('smartDormAuthenticated') === 'true'
+    Boolean(localStorage.getItem(TOKEN_KEY))
   )
+  const [currentUser, setCurrentUser] = useState(() => {
+    const savedUser = localStorage.getItem(USER_KEY)
+
+    try {
+      return savedUser ? JSON.parse(savedUser) : null
+    } catch {
+      return null
+    }
+  })
 
   const [activePage, setActivePage] = useState('dashboard')
-  const [selectedDeviceId, setSelectedDeviceId] = useState('dorm-main')
+  const [sidebarCollapsed, setSidebarCollapsed] = useState(false)
+  const [devices, setDevices] = useState([])
+  const [selectedDeviceId, setSelectedDeviceId] = useState('')
 
   const [stats, setStats] = useState(null)
   const [latest, setLatest] = useState(null)
@@ -47,9 +61,14 @@ function App() {
   const [loading, setLoading] = useState(true)
   const [error, setError] = useState('')
   const [lastSuccessfulFetch, setLastSuccessfulFetch] = useState(null)
+  const [statusNow, setStatusNow] = useState(() => Date.now())
+  const [addDeviceOpen, setAddDeviceOpen] = useState(false)
+  const [createdDeviceCredentials, setCreatedDeviceCredentials] = useState(null)
+  const [renamingDevice, setRenamingDevice] = useState(null)
+  const [deletingDevice, setDeletingDevice] = useState(null)
 
-  const selectedDevice = DEVICES.find(
-    device => device.id === selectedDeviceId
+  const selectedDevice = devices.find(
+    device => String(device.id) === String(selectedDeviceId)
   )
 
   const studyScore = useMemo(() => {
@@ -68,100 +87,238 @@ function App() {
   }, [latest])
 
   const deviceOnline = useMemo(() => {
-    if (!selectedDevice?.real || !lastSuccessfulFetch) return false
+    return isDeviceOnline(selectedDevice, statusNow)
+  }, [selectedDevice, statusNow])
 
-    return Date.now() - lastSuccessfulFetch.getTime() < 15000
-  }, [lastSuccessfulFetch, selectedDevice])
-
-  async function fetchJson(endpoint) {
-    const response = await fetch(`${API_BASE_URL}${endpoint}`)
-
-    if (!response.ok) {
-      throw new Error(`${endpoint} returned ${response.status}`)
-    }
-
-    return response.json()
-  }
-
-  async function fetchData() {
-    if (!selectedDevice?.real) {
-      setLoading(false)
-      return
-    }
+  const fetchData = useCallback(async signal => {
+    if (!authenticated || !selectedDeviceId) return
 
     try {
-      const [
-        statsData,
-        latestData,
-        averageData,
-        highestData,
-        historyData
-      ] = await Promise.all([
-        fetchJson('/stats'),
-        fetchJson('/latest'),
-        fetchJson('/average'),
-        fetchJson('/highest-temperature'),
-        fetchJson('/history')
+      const [deviceData, statsData, latestData, historyData] = await Promise.all([
+        apiRequest(`/devices/${selectedDeviceId}`, { signal }),
+        apiRequest(`/devices/${selectedDeviceId}/stats`, { signal }),
+        apiRequest(`/devices/${selectedDeviceId}/readings/latest`, { signal }),
+        apiRequest(`/devices/${selectedDeviceId}/history?range=24h`, { signal })
       ])
-
+      setDevices(current => current.map(device =>
+        device.id === deviceData.id ? deviceData : device
+      ))
       setStats(statsData)
       setLatest(latestData)
-      setAverage(averageData)
-      setHighest(highestData)
+      setAverage({
+        average_temperature: statsData.temperature.avg,
+        average_humidity: statsData.humidity.avg,
+        average_light: statsData.light.avg,
+        average_noise: statsData.noise.avg
+      })
+      setHighest({ highest_temperature: statsData.temperature.max })
       setHistory(Array.isArray(historyData) ? historyData : [])
 
       setLastSuccessfulFetch(new Date())
       setError('')
     } catch (fetchError) {
-      console.error(fetchError)
-      setError(
-        'Unable to reach the backend. Make sure FastAPI and PostgreSQL are running.'
-      )
+      if (fetchError.code === 'aborted') return
+      setError(getApiErrorMessage(fetchError))
     } finally {
       setLoading(false)
     }
-  }
+  }, [authenticated, selectedDeviceId])
 
   useEffect(() => {
-    setLoading(true)
-    fetchData()
+    const interval = window.setInterval(() => setStatusNow(Date.now()), 5000)
+    return () => window.clearInterval(interval)
+  }, [])
 
-    const interval = setInterval(fetchData, 5000)
-
-    return () => clearInterval(interval)
-  }, [selectedDeviceId])
-
-  function handleLogin() {
-    localStorage.setItem('smartDormAuthenticated', 'true')
-    setAuthenticated(true)
-  }
-
-  function logout() {
-    localStorage.removeItem('smartDormAuthenticated')
+  const logout = useCallback(() => {
+    localStorage.removeItem(TOKEN_KEY)
+    localStorage.removeItem(USER_KEY)
+    setCurrentUser(null)
     setAuthenticated(false)
+    setCreatedDeviceCredentials(null)
+    setAddDeviceOpen(false)
+    setRenamingDevice(null)
+    setDeletingDevice(null)
+    navigate('/login', { replace: true })
+  }, [navigate])
+
+  const clearDeviceData = useCallback(() => {
+    setLatest(null)
+    setStats(null)
+    setAverage(null)
+    setHighest(null)
+    setHistory([])
+    setLastSuccessfulFetch(null)
+  }, [])
+
+  const handleCreateDevice = useCallback(async deviceData => {
+    const created = await apiRequest('/devices', {
+      method: 'POST',
+      body: JSON.stringify(deviceData)
+    })
+    const { api_key: apiKey, ...publicDevice } = created
+    try {
+      const refreshedDevices = await apiRequest('/devices')
+      setDevices(Array.isArray(refreshedDevices) ? refreshedDevices : [publicDevice])
+    } catch {
+      setDevices(current => [
+        ...current.filter(device => device.id !== publicDevice.id),
+        publicDevice
+      ])
+    }
+    setSelectedDeviceId(String(created.id))
+    clearDeviceData()
+    setLoading(true)
+    setError('')
+    setAddDeviceOpen(false)
+    setCreatedDeviceCredentials({
+      name: created.name,
+      apiKey
+    })
+    return created
+  }, [clearDeviceData])
+
+  const handleRenameDevice = useCallback(async (deviceId, name) => {
+    const updated = await apiRequest(`/devices/${deviceId}`, {
+      method: 'PATCH',
+      body: JSON.stringify({ name })
+    })
+    setDevices(current => current.map(device =>
+      device.id === updated.id ? updated : device
+    ))
+    setRenamingDevice(null)
+    return updated
+  }, [])
+
+  const handleDeleteDevice = useCallback(async deviceId => {
+    await apiRequest(`/devices/${deviceId}`, { method: 'DELETE' })
+    const refreshedDevices = await apiRequest('/devices')
+    const ownedDevices = Array.isArray(refreshedDevices) ? refreshedDevices : []
+    setDevices(ownedDevices)
+    setSelectedDeviceId(current => {
+      if (String(current) !== String(deviceId)) return current
+      return String(ownedDevices[0]?.id || '')
+    })
+    if (String(selectedDeviceId) === String(deviceId) || ownedDevices.length === 0) {
+      clearDeviceData()
+    }
+    setDeletingDevice(null)
+  }, [clearDeviceData, selectedDeviceId])
+
+  useEffect(() => {
+    if (!authenticated || !dashboardVisible) return undefined
+    onUnauthorized(logout)
+    const controller = new AbortController()
+    apiRequest('/auth/me', { signal: controller.signal })
+      .then(setCurrentUser)
+      .then(() => apiRequest('/devices', { signal: controller.signal }))
+      .then(data => {
+        const ownedDevices = Array.isArray(data) ? data : []
+        setDevices(ownedDevices)
+        setSelectedDeviceId(current => {
+          const currentIsOwned = ownedDevices.some(
+            device => String(device.id) === String(current)
+          )
+          return currentIsOwned ? current : String(ownedDevices[0]?.id || '')
+        })
+        if (ownedDevices.length === 0) {
+          setLatest(null)
+          setStats(null)
+          setAverage(null)
+          setHighest(null)
+          setHistory([])
+        }
+        setError('')
+      })
+      .catch(fetchError => {
+        if (fetchError.code !== 'aborted') setError(getApiErrorMessage(fetchError))
+      })
+      .finally(() => setLoading(false))
+    return () => {
+      controller.abort()
+      onUnauthorized(null)
+    }
+  }, [authenticated, dashboardVisible, logout])
+
+  useEffect(() => {
+    if (!authenticated || !dashboardVisible || !selectedDeviceId) return undefined
+    const controller = new AbortController()
+    const initialFetch = setTimeout(() => fetchData(controller.signal), 0)
+    const interval = setInterval(() => fetchData(controller.signal), 5000)
+    return () => {
+      controller.abort()
+      clearTimeout(initialFetch)
+      clearInterval(interval)
+    }
+  }, [selectedDeviceId, authenticated, dashboardVisible, fetchData])
+
+  function handleLogin(authData) {
+    localStorage.setItem(TOKEN_KEY, authData.access_token)
+    localStorage.setItem(USER_KEY, JSON.stringify(authData.user))
+    setCurrentUser(authData.user)
+    setAuthenticated(true)
+    setError('')
+    navigate('/dashboard', { replace: true })
   }
 
-  if (!authenticated) {
-    return <LoginScreen onLogin={handleLogin} />
+  if (pathname === '/') {
+    return (
+      <RouteTransition routeKey={pathname}>
+        <LandingPage authenticated={authenticated} />
+      </RouteTransition>
+    )
   }
+
+  if (pathname === '/login' || pathname === '/register') {
+    if (authenticated) return <Redirect to="/dashboard" />
+
+    const initialMode = pathname === '/register' ? 'register' : 'login'
+    return (
+      <RouteTransition routeKey={pathname}>
+        <LoginScreen
+          key={pathname}
+          initialMode={initialMode}
+          onLogin={handleLogin}
+          onModeChange={mode => navigate(mode === 'register' ? '/register' : '/login')}
+          onBack={() => navigate('/')}
+        />
+      </RouteTransition>
+    )
+  }
+
+  if (pathname !== '/dashboard') return <Redirect to="/" />
+  if (!authenticated) return <Redirect to="/login" />
 
   return (
+    <RouteTransition routeKey={pathname}>
     <div className="application-background">
-      <div className="app-shell">
+      <div className={`app-shell ${sidebarCollapsed ? 'sidebar-is-collapsed' : ''}`}>
         <Sidebar
           activePage={activePage}
           setActivePage={setActivePage}
           logout={logout}
+          currentUser={currentUser}
+          collapsed={sidebarCollapsed}
+          setCollapsed={setSidebarCollapsed}
         />
 
         <main className="main-content">
           <Topbar
+            devices={devices}
             selectedDeviceId={selectedDeviceId}
             setSelectedDeviceId={setSelectedDeviceId}
             deviceOnline={deviceOnline}
+            onAddDevice={() => setAddDeviceOpen(true)}
           />
 
-          <div key={activePage} className="page-transition">
+          <AnimatePresence mode="wait">
+          <motion.div
+            key={activePage}
+            className="page-transition"
+            initial={{ opacity: 0, y: 14 }}
+            animate={{ opacity: 1, y: 0 }}
+            exit={{ opacity: 0, y: -8 }}
+            transition={{ duration: 0.28, ease: [0.22, 1, 0.36, 1] }}
+          >
             {activePage === 'dashboard' && (
               <DashboardPage
                 selectedDevice={selectedDevice}
@@ -178,66 +335,154 @@ function App() {
                 history={history}
                 lastSuccessfulFetch={lastSuccessfulFetch}
                 refresh={fetchData}
+                currentUser={currentUser}
+                onAddDevice={() => setAddDeviceOpen(true)}
               />
             )}
 
             {activePage === 'analytics' && (
               <AnalyticsPage
                 selectedDevice={selectedDevice}
-                history={selectedDevice?.real ? history : []}
+                history={history}
               />
             )}
 
             {activePage === 'devices' && (
               <DevicesPage
+                devices={devices}
                 selectedDeviceId={selectedDeviceId}
                 setSelectedDeviceId={setSelectedDeviceId}
-                deviceOnline={deviceOnline}
+                statusNow={statusNow}
+                onAddDevice={() => setAddDeviceOpen(true)}
+                onRenameDevice={setRenamingDevice}
+                onDeleteDevice={setDeletingDevice}
               />
             )}
 
-            {activePage === 'system' && <SystemPage />}
-          </div>
+            {activePage === 'settings' && (
+              <SettingsPage
+                currentUser={currentUser}
+                selectedDevice={selectedDevice}
+                deviceOnline={deviceOnline}
+                lastSuccessfulFetch={lastSuccessfulFetch}
+              />
+            )}
+          </motion.div>
+          </AnimatePresence>
         </main>
       </div>
+      <AddDeviceModal
+        open={addDeviceOpen}
+        onClose={() => setAddDeviceOpen(false)}
+        onCreate={handleCreateDevice}
+      />
+      <DeviceKeyModal
+        credentials={createdDeviceCredentials}
+        onDone={() => setCreatedDeviceCredentials(null)}
+      />
+      <RenameDeviceModal
+        key={renamingDevice?.id || 'rename-closed'}
+        device={renamingDevice}
+        onClose={() => setRenamingDevice(null)}
+        onRename={handleRenameDevice}
+      />
+      <DeleteDeviceModal
+        key={deletingDevice?.id || 'delete-closed'}
+        device={deletingDevice}
+        onClose={() => setDeletingDevice(null)}
+        onDelete={handleDeleteDevice}
+      />
     </div>
+    </RouteTransition>
   )
 }
 
-function LoginScreen({ onLogin }) {
+function RouteTransition({ routeKey, children }) {
+  const reducedMotion = useReducedMotion()
+
+  return (
+    <AnimatePresence mode="wait" initial={false}>
+      <motion.div
+        className="route-frame"
+        key={routeKey}
+        initial={reducedMotion ? { opacity: 1 } : { opacity: 0, y: 8, filter: 'blur(5px)' }}
+        animate={{ opacity: 1, y: 0, filter: 'blur(0px)' }}
+        exit={reducedMotion ? { opacity: 1 } : { opacity: 0, y: -6, filter: 'blur(3px)' }}
+        transition={{ duration: reducedMotion ? 0 : 0.38, ease: [0.22, 1, 0.36, 1] }}
+      >
+        {children}
+      </motion.div>
+    </AnimatePresence>
+  )
+}
+
+function LoginScreen({ onLogin, initialMode = 'login', onModeChange, onBack }) {
+  const [mode, setMode] = useState(initialMode)
+  const [username, setUsername] = useState('')
   const [email, setEmail] = useState('')
   const [password, setPassword] = useState('')
   const [showPassword, setShowPassword] = useState(false)
   const [formError, setFormError] = useState('')
+  const [submitting, setSubmitting] = useState(false)
 
-  function handleSubmit(event) {
+  const registering = mode === 'register'
+
+  async function handleSubmit(event) {
     event.preventDefault()
+
+    if (registering && username.trim().length < 2) {
+      setFormError('Username must contain at least 2 characters.')
+      return
+    }
 
     if (!email.trim()) {
       setFormError('Enter your email address.')
       return
     }
 
-    if (password.length < 6) {
-      setFormError('Password must contain at least 6 characters.')
+    if (password.length < 8) {
+      setFormError('Password must contain at least 8 characters.')
       return
     }
 
+    setSubmitting(true)
     setFormError('')
-    onLogin()
+
+    try {
+      const endpoint = registering ? '/auth/register' : '/auth/login'
+      const body = registering
+        ? { username: username.trim(), email: email.trim(), password }
+        : { email: email.trim(), password }
+
+      const data = await apiRequest(endpoint, {
+        method: 'POST',
+        body: JSON.stringify(body),
+        auth: false
+      })
+      onLogin(data)
+    } catch (error) {
+      setFormError(error.message || 'Unable to connect to the backend.')
+    } finally {
+      setSubmitting(false)
+    }
+  }
+
+  function switchMode() {
+    const nextMode = mode === 'login' ? 'register' : 'login'
+    setMode(nextMode)
+    onModeChange?.(nextMode)
+    setFormError('')
   }
 
   return (
     <div className="login-page">
-      <div className="login-background-grid" />
-      <div className="login-glow login-glow-one" />
-      <div className="login-glow login-glow-two" />
+      <div className="login-background-grid" aria-hidden="true" />
+      <div className="login-auth-orbit" aria-hidden="true"><i /><i /><i /></div>
 
       <main className="login-shell">
         <section className="login-hero">
-          <header className="login-brand login-swipe delay-one">
+          <header className="login-brand">
             <div className="brand-icon">SD</div>
-
             <div>
               <strong>Smart Dorm</strong>
               <span>Environmental intelligence</span>
@@ -245,114 +490,85 @@ function LoginScreen({ onLogin }) {
           </header>
 
           <div className="login-hero-content">
-            <p className="login-eyebrow login-swipe delay-two">
-              FULL-STACK IOT PLATFORM
+            <p className="login-eyebrow">PRIVATE ENVIRONMENTAL DATA</p>
+            <h1>Return to a room you understand.</h1>
+            <p className="login-hero-description">
+              Your live conditions, history, and device controls stay connected
+              to one secure account.
             </p>
-
-            <h1 className="login-swipe delay-three">
-              Your room,
-              <span> intelligently monitored.</span>
-            </h1>
-
-            <p className="login-hero-description login-swipe delay-four">
-              A connected monitoring system combining ESP32 hardware,
-              FastAPI, PostgreSQL, and a responsive React dashboard.
-            </p>
-
-            <div className="login-capabilities">
-              <LoginCapability
-                icon="01"
-                title="Monitor"
-                description="Live environmental readings"
-                delay="delay-five"
-              />
-
-              <LoginCapability
-                icon="02"
-                title="Analyze"
-                description="Historical sensor trends"
-                delay="delay-six"
-              />
-
-              <LoginCapability
-                icon="03"
-                title="Improve"
-                description="Actionable room insights"
-                delay="delay-seven"
-              />
+            <div className="login-device-visual" aria-hidden="true">
+              <div className="login-device-screen">
+                <span>ROOM 214</span>
+                <strong>72.4°</strong>
+                <small>43% HUMIDITY</small>
+              </div>
+              <i />
             </div>
           </div>
 
-          <div className="login-flow login-swipe delay-eight">
-            <div>
-              <span>ESP32</span>
-              <small>Hardware</small>
-            </div>
-
-            <strong>→</strong>
-
-            <div>
-              <span>FastAPI</span>
-              <small>Backend</small>
-            </div>
-
-            <strong>→</strong>
-
-            <div>
-              <span>PostgreSQL</span>
-              <small>Storage</small>
-            </div>
-
-            <strong>→</strong>
-
-            <div>
-              <span>React</span>
-              <small>Dashboard</small>
-            </div>
+          <div className="login-trust-line">
+            <span><i />Encrypted session</span>
+            <span>Account-scoped readings</span>
           </div>
         </section>
 
         <section className="login-access">
-          <div className="login-access-decoration" />
+          <button type="button" className="login-back-button" onClick={onBack}>
+            <span aria-hidden="true">←</span> Overview
+          </button>
 
           <div className="login-form-card">
-            <div className="login-card-icon">SD</div>
-
             <div className="login-card-heading">
-              <p className="login-eyebrow">DASHBOARD ACCESS</p>
-              <h2>Welcome back.</h2>
+              <p className="login-eyebrow">{registering ? 'BEGIN MONITORING' : 'DASHBOARD ACCESS'}</p>
+              <h2>{registering ? 'Create your space.' : 'Welcome back.'}</h2>
               <p>
-                Sign in to manage your connected monitors and view room data.
+                {registering
+                  ? 'Create a secure account for your monitor and its sensor history.'
+                  : 'Sign in to continue to your environmental dashboard.'}
               </p>
             </div>
 
             <form onSubmit={handleSubmit}>
+              {registering && (
+                <label>
+                  <span>Username</span>
+
+                  <div className="login-input-group">
+                    <input
+                      type="text"
+                      placeholder="Vivaan"
+                      value={username}
+                      onChange={event => setUsername(event.target.value)}
+                      autoComplete="username"
+                    />
+                  </div>
+                </label>
+              )}
+
               <label>
-                Email address
+                <span>Email address</span>
 
                 <div className="login-input-group">
-                  <span>@</span>
-
                   <input
                     type="email"
                     placeholder="user@example.com"
                     value={email}
                     onChange={event => setEmail(event.target.value)}
+                    autoComplete="email"
                   />
                 </div>
               </label>
 
               <label>
-                Password
+                <span>Password</span>
 
                 <div className="login-input-group">
-                  <span>●</span>
-
                   <input
                     type={showPassword ? 'text' : 'password'}
-                    placeholder="Enter your password"
+                    placeholder="At least 8 characters"
                     value={password}
                     onChange={event => setPassword(event.target.value)}
+                    autoComplete={registering ? 'new-password' : 'current-password'}
                   />
 
                   <button
@@ -367,50 +583,47 @@ function LoginScreen({ onLogin }) {
 
               {formError && <p className="form-error">{formError}</p>}
 
-              <button type="submit" className="login-submit">
-                <span>Open dashboard</span>
+              <button type="submit" className="login-submit" disabled={submitting}>
+                <span>
+                  {submitting
+                    ? 'Connecting...'
+                    : registering
+                      ? 'Create account'
+                      : 'Open dashboard'}
+                </span>
                 <span className="login-submit-arrow">→</span>
               </button>
             </form>
 
-            <div className="login-demo-message">
-              <span>✓</span>
+            <button type="button" className="logout-button" onClick={switchMode}>
+              {registering
+                ? 'Already have an account? Sign in'
+                : 'New here? Create an account'}
+            </button>
 
-              <div>
-                <strong>Demo authentication enabled</strong>
-                <p>Real FastAPI authentication will be connected next.</p>
-              </div>
-            </div>
+            <p className="login-privacy-note">
+              Passwords are hashed. Dashboard requests use authenticated JWT sessions.
+            </p>
           </div>
-
-          <p className="login-project-label">
-            Computer Engineering · Embedded Systems · Full-Stack Development
-          </p>
         </section>
       </main>
     </div>
   )
 }
 
-function LoginCapability({ icon, title, description, delay }) {
-  return (
-    <article className={`login-capability login-swipe ${delay}`}>
-      <span>{icon}</span>
-
-      <div>
-        <strong>{title}</strong>
-        <p>{description}</p>
-      </div>
-    </article>
-  )
-}
-
-function Sidebar({ activePage, setActivePage, logout }) {
+function Sidebar({
+  activePage,
+  setActivePage,
+  logout,
+  currentUser,
+  collapsed,
+  setCollapsed
+}) {
   const links = [
-    { id: 'dashboard', label: 'Dashboard', icon: '⌂' },
-    { id: 'analytics', label: 'Analytics', icon: '⌁' },
-    { id: 'devices', label: 'Devices', icon: '▣' },
-    { id: 'system', label: 'System', icon: '⚙' }
+    { id: 'dashboard', label: 'Overview', icon: '01' },
+    { id: 'analytics', label: 'Analytics', icon: '02' },
+    { id: 'devices', label: 'Devices', icon: '03' },
+    { id: 'settings', label: 'Settings', icon: '04' }
   ]
 
   return (
@@ -422,6 +635,14 @@ function Sidebar({ activePage, setActivePage, logout }) {
           <strong>Smart Dorm</strong>
           <span>Assistant</span>
         </div>
+        <button
+          type="button"
+          className="sidebar-collapse"
+          aria-label={collapsed ? 'Expand sidebar' : 'Collapse sidebar'}
+          onClick={() => setCollapsed(current => !current)}
+        >
+          {collapsed ? '→' : '←'}
+        </button>
       </div>
 
       <nav className="sidebar-navigation">
@@ -432,6 +653,7 @@ function Sidebar({ activePage, setActivePage, logout }) {
             key={link.id}
             className={activePage === link.id ? 'nav-item active' : 'nav-item'}
             onClick={() => setActivePage(link.id)}
+            title={collapsed ? link.label : undefined}
           >
             <span className="nav-icon">{link.icon}</span>
             <span>{link.label}</span>
@@ -441,16 +663,17 @@ function Sidebar({ activePage, setActivePage, logout }) {
 
       <div className="sidebar-footer">
         <div className="user-card">
-          <div className="user-avatar">VK</div>
+          <div className="user-avatar">{getInitials(currentUser?.username)}</div>
 
           <div>
-            <strong>User</strong>
-            <span>User</span>
+            <strong>{currentUser?.username || 'User'}</strong>
+            <span>{currentUser?.email || 'Signed in'}</span>
           </div>
         </div>
 
-        <button className="logout-button" onClick={logout}>
-          Log out
+        <button className="logout-button" onClick={logout} aria-label="Log out">
+          <span>Log out</span>
+          <i aria-hidden="true">↗</i>
         </button>
       </div>
     </aside>
@@ -458,33 +681,46 @@ function Sidebar({ activePage, setActivePage, logout }) {
 }
 
 function Topbar({
+  devices,
   selectedDeviceId,
   setSelectedDeviceId,
-  deviceOnline
+  deviceOnline,
+  onAddDevice
 }) {
+  const hasSelectedDevice = Boolean(selectedDeviceId)
+
   return (
     <header className="topbar">
       <div>
-        <p>SMART DORM ASSISTANT</p>
-        <h2>Environmental Control Center</h2>
+        <p>SMART DORM / LIVE WORKSPACE</p>
+        <h2>Environmental control</h2>
       </div>
 
       <div className="topbar-actions">
         <div className={deviceOnline ? 'status online' : 'status offline'}>
           <span />
-          {deviceOnline ? 'Device online' : 'Device offline'}
+          {deviceOnline
+            ? 'Device online'
+            : hasSelectedDevice
+              ? 'Device offline'
+              : 'No device selected'}
         </div>
 
         <select
           value={selectedDeviceId}
           onChange={event => setSelectedDeviceId(event.target.value)}
         >
-          {DEVICES.map(device => (
+          <option value="">Select a device</option>
+          {devices.map(device => (
             <option value={device.id} key={device.id}>
               {device.name}
             </option>
           ))}
         </select>
+        <button className="topbar-add-device" type="button" onClick={onAddDevice}>
+          <span aria-hidden="true">+</span>
+          Add Monitor
+        </button>
       </div>
     </header>
   )
@@ -504,12 +740,23 @@ function DashboardPage({
   recommendations,
   history,
   lastSuccessfulFetch,
-  refresh
+  refresh,
+  currentUser,
+  onAddDevice
 }) {
-  if (!selectedDevice.real) {
+  if (!selectedDevice) {
     return (
       <PageContainer>
-        <EmptyDeviceState device={selectedDevice} />
+        <section className="empty-device">
+          <div>SD</div>
+          <p className="eyebrow">NO DEVICES YET</p>
+          <h1>Add your first monitor</h1>
+          <p>Create your first Smart Dorm monitor.</p>
+          <button className="empty-device-add" type="button" onClick={onAddDevice}>
+            <span aria-hidden="true">+</span>
+            Add Monitor
+          </button>
+        </section>
       </PageContainer>
     )
   }
@@ -518,48 +765,51 @@ function DashboardPage({
     <PageContainer>
       <section className="page-heading dashboard-heading">
         <div>
-          <p className="eyebrow">LIVE DASHBOARD</p>
-          <h1>Good afternoon, Vivaan</h1>
+          <p className="eyebrow">LIVE ROOM / {selectedDevice.location || 'UNASSIGNED'}</p>
+          <h1>Good afternoon,<br />{currentUser?.username || 'User'}.</h1>
           <p>
-            Latest environmental information from {selectedDevice.name}.
+            Your room at a glance, with the context behind every reading.
           </p>
         </div>
 
-        <button className="refresh-button" onClick={refresh}>
-          Refresh data
+        <button className="refresh-button" onClick={() => refresh()}>
+          <span>Refresh</span><i aria-hidden="true">↻</i>
         </button>
       </section>
 
-      {error && <div className="error-banner">{error}</div>}
+      {error && (
+        <div className="error-banner" role="alert">
+          <span>{error}</span>
+          <button type="button" onClick={() => refresh()}>Retry</button>
+        </div>
+      )}
+      {!loading && !error && !latest && (
+        <div className="error-banner">No sensor readings yet.</div>
+      )}
 
-      <section className="device-summary stagger-card">
-        <div className="device-summary-name">
-          <div className="device-icon">⌁</div>
-
+      <section className="dashboard-hero stagger-card">
+        <div className="dashboard-score">
+          <span className="dashboard-score__ring" style={{ '--score': `${studyScore * 3.6}deg` }}>
+            <strong>{studyScore}</strong><small>/100</small>
+          </span>
           <div>
-            <h3>{selectedDevice.name}</h3>
-            <p>
-              {selectedDevice.location} · {selectedDevice.type}
-            </p>
+            <p className="eyebrow">ENVIRONMENT SCORE</p>
+            <h2>{studyScore >= 80 ? 'Ready for focus.' : 'A few adjustments will help.'}</h2>
+            <p>Calculated from the latest temperature, humidity, light, and noise readings.</p>
           </div>
         </div>
-
-        <div className="summary-values">
-          <SummaryValue
-            label="Status"
-            value={deviceOnline ? 'Online' : 'Offline'}
-            className={deviceOnline ? 'green-text' : 'red-text'}
-          />
-
-          <SummaryValue
-            label="Last synchronized"
-            value={formatTime(lastSuccessfulFetch)}
-          />
-
-          <SummaryValue
-            label="Total readings"
-            value={formatNumber(stats?.total_readings)}
-          />
+        <div className="dashboard-device-brief">
+          <div>
+            <span className={deviceOnline ? 'device-beacon online' : 'device-beacon'}><i /></span>
+            <p>ACTIVE MONITOR</p>
+          </div>
+          <h3>{selectedDevice.name}</h3>
+          <p>{selectedDevice.location || 'No location set'} · ESP32 Environment Monitor</p>
+          <dl>
+            <div><dt>Status</dt><dd className={deviceOnline ? 'green-text' : 'red-text'}>{deviceOnline ? 'Online' : 'Offline'}</dd></div>
+            <div><dt>Last sync</dt><dd>{formatTime(lastSuccessfulFetch)}</dd></div>
+            <div><dt>Readings</dt><dd>{formatNumber(stats?.count)}</dd></div>
+          </dl>
         </div>
       </section>
 
@@ -574,7 +824,7 @@ function DashboardPage({
             </div>
           </div>
 
-          <span>{studyScore}/100 focus score</span>
+          <span>Latest room assessment</span>
         </section>
       )}
 
@@ -586,148 +836,182 @@ function DashboardPage({
             average?.average_temperature,
             '°F'
           )}`}
-          icon="T"
-          tone="blue"
+          icon="01"
+          tone="temperature"
         />
 
         <MetricCard
           label="Humidity"
           value={loading ? '—' : formatValue(latest?.humidity, '%')}
           detail={`Average ${formatValue(average?.average_humidity, '%')}`}
-          icon="H"
-          tone="cyan"
+          icon="02"
+          tone="humidity"
         />
 
         <MetricCard
           label="Light level"
           value={loading ? '—' : formatNumber(latest?.light)}
           detail={`Average ${formatNumber(average?.average_light)}`}
-          icon="L"
-          tone="yellow"
+          icon="03"
+          tone="light"
         />
 
         <MetricCard
           label="Noise level"
           value={loading ? '—' : formatNumber(latest?.noise)}
           detail={`Average ${formatNumber(average?.average_noise)}`}
-          icon="N"
-          tone="pink"
+          icon="04"
+          tone="noise"
         />
       </section>
 
-      <section className="two-column-layout">
-        <FocusScoreCard score={studyScore} />
+      <section className="dashboard-story">
+        <Chart
+          title="Room temperature"
+          subtitle="The latest movement across your recorded history"
+          data={history}
+          dataKey="temperature"
+          stroke="#8eabff"
+          unit="°F"
+          featured
+        />
         <RecommendationsCard recommendations={recommendations} />
       </section>
 
-      <section className="two-column-layout">
-        <Chart
-          title="Temperature trend"
-          subtitle="Recent temperature readings"
-          data={history}
-          dataKey="temperature"
-          stroke="#60a5fa"
-          unit="°F"
-        />
-
-        <Chart
-          title="Humidity trend"
-          subtitle="Recent humidity readings"
-          data={history}
-          dataKey="humidity"
-          stroke="#22d3ee"
-          unit="%"
-        />
-      </section>
-
-      <section className="detail-grid">
+      <section className="detail-grid dashboard-detail-rail">
         <DetailCard
-          label="Highest recorded temperature"
+          label="Highest temperature"
           value={formatValue(highest?.highest_temperature, '°F')}
         />
-
         <DetailCard label="Refresh interval" value="5 seconds" />
-        <DetailCard label="Data persistence" value="PostgreSQL" />
+        <DetailCard label="History window" value="24 hours" />
       </section>
     </PageContainer>
   )
 }
 
 function AnalyticsPage({ selectedDevice, history }) {
-  if (!selectedDevice.real) {
+  const [metric, setMetric] = useState('temperature')
+  const metricConfig = {
+    temperature: { label: 'Temperature', unit: '°F', stroke: '#8eabff' },
+    humidity: { label: 'Humidity', unit: '%', stroke: '#7ccac3' },
+    light: { label: 'Light', unit: '', stroke: '#d7b071' },
+    noise: { label: 'Noise', unit: '', stroke: '#c9969e' }
+  }
+  const config = metricConfig[metric]
+  const readings = history
+    .map(item => Number(item[metric]))
+    .filter(value => Number.isFinite(value))
+  const averageValue = readings.length
+    ? readings.reduce((sum, value) => sum + value, 0) / readings.length
+    : null
+  const currentValue = readings.at(-1)
+  const previousValue = readings.at(-2)
+  const change = Number.isFinite(currentValue) && Number.isFinite(previousValue)
+    ? currentValue - previousValue
+    : null
+
+  if (!selectedDevice) {
     return (
       <PageContainer>
-        <EmptyDeviceState device={selectedDevice} />
+        <section className="empty-device"><h1>No device selected</h1></section>
       </PageContainer>
     )
   }
 
   return (
     <PageContainer>
-      <CenteredPageHeading
-        eyebrow="ANALYTICS"
-        title="Historical sensor data"
-        description="Review environmental changes recorded by your ESP32."
-      />
+      <section className="analytics-heading">
+        <div>
+          <p className="eyebrow">24-HOUR HISTORY</p>
+          <h1>Read the room<br />over time.</h1>
+        </div>
+        <p>
+          Explore one signal at a time to see how {selectedDevice.name} changes
+          throughout the day.
+        </p>
+      </section>
 
-      <section className="analytics-grid">
-        <Chart
-          title="Temperature"
-          subtitle="Degrees Fahrenheit"
-          data={history}
-          dataKey="temperature"
-          stroke="#60a5fa"
-          unit="°F"
-        />
+      <nav className="metric-filter" aria-label="Select a sensor metric">
+        {Object.entries(metricConfig).map(([key, item], index) => (
+          <button
+            type="button"
+            className={metric === key ? 'active' : ''}
+            onClick={() => setMetric(key)}
+            key={key}
+          >
+            <span>{String(index + 1).padStart(2, '0')}</span>
+            {item.label}
+          </button>
+        ))}
+      </nav>
 
+      <section className="analytics-focus">
         <Chart
-          title="Humidity"
-          subtitle="Relative humidity"
+          title={config.label}
+          subtitle={`Recorded by ${selectedDevice.name}`}
           data={history}
-          dataKey="humidity"
-          stroke="#22d3ee"
-          unit="%"
+          dataKey={metric}
+          stroke={config.stroke}
+          unit={config.unit}
+          featured
         />
+        <aside className="analytics-inspector">
+          <p>SELECTED SIGNAL</p>
+          <strong>{formatValue(currentValue, config.unit)}</strong>
+          <span className={change >= 0 ? 'is-rising' : 'is-falling'}>
+            {Number.isFinite(change) ? `${change >= 0 ? '↑' : '↓'} ${Math.abs(change).toFixed(1)}${config.unit}` : 'No comparison'}
+          </span>
+          <dl>
+            <div><dt>Average</dt><dd>{formatValue(averageValue, config.unit)}</dd></div>
+            <div><dt>Lowest</dt><dd>{formatValue(readings.length ? Math.min(...readings) : null, config.unit)}</dd></div>
+            <div><dt>Highest</dt><dd>{formatValue(readings.length ? Math.max(...readings) : null, config.unit)}</dd></div>
+            <div><dt>Samples</dt><dd>{readings.length}</dd></div>
+          </dl>
+        </aside>
+      </section>
 
-        <Chart
-          title="Light"
-          subtitle="Relative light reading"
-          data={history}
-          dataKey="light"
-          stroke="#facc15"
-          unit=""
-        />
-
-        <Chart
-          title="Noise"
-          subtitle="Relative noise reading"
-          data={history}
-          dataKey="noise"
-          stroke="#fb7185"
-          unit=""
-        />
+      <section className="reading-stream">
+        <header><span>RECENT READING STREAM</span><span>Newest first</span></header>
+        {history.slice(-5).reverse().map((item, index) => (
+          <div key={item.id ?? index}>
+            <span>{String(index + 1).padStart(2, '0')}</span>
+            <strong>{formatValue(item[metric], config.unit)}</strong>
+            <small>{item.timestamp ? new Date(item.timestamp).toLocaleString() : `Reading ${item.id ?? '—'}`}</small>
+          </div>
+        ))}
       </section>
     </PageContainer>
   )
 }
 
 function DevicesPage({
+  devices,
   selectedDeviceId,
   setSelectedDeviceId,
-  deviceOnline
+  statusNow,
+  onAddDevice,
+  onRenameDevice,
+  onDeleteDevice
 }) {
   return (
     <PageContainer>
-      <CenteredPageHeading
-        eyebrow="DEVICES"
-        title="Connected monitors"
-        description="View and select the environmental devices connected to your account."
-      />
+      <section className="devices-heading">
+        <div>
+          <p className="eyebrow">HARDWARE LIBRARY</p>
+          <h1>Your physical<br />connection.</h1>
+          <p>Choose the monitor that supplies live readings to this workspace.</p>
+        </div>
+        <button className="devices-add-button" type="button" onClick={onAddDevice}>
+          <span aria-hidden="true">+</span>
+          Add Device
+        </button>
+      </section>
 
-      <section className="devices-grid">
-        {DEVICES.map((device, index) => {
-          const online = device.real && deviceOnline
-          const selected = device.id === selectedDeviceId
+      <section className="devices-workbench">
+        {devices.map((device, index) => {
+          const online = isDeviceOnline(device, statusNow)
+          const selected = String(device.id) === String(selectedDeviceId)
 
           return (
             <article
@@ -737,85 +1021,127 @@ function DevicesPage({
               style={{ animationDelay: `${index * 100}ms` }}
               key={device.id}
             >
-              <div className="device-card-header">
-                <div className="device-icon large">⌁</div>
-
+              <div className="device-card-visual" aria-hidden="true">
+                <div className="device-card-monitor">
+                  <span>SD</span><i />
+                </div>
+                <small>{device.device_type || 'ESP32'} / UNIT {String(index + 1).padStart(2, '0')}</small>
+              </div>
+              <div className="device-card-content">
                 <div className={online ? 'status online' : 'status offline'}>
                   <span />
                   {online ? 'Online' : 'Offline'}
                 </div>
+                <h3>{device.name}</h3>
+                <p>{device.location || 'No room assigned'}</p>
+                <dl>
+                  <div><dt>Hardware</dt><dd>{device.device_type || 'ESP32'}</dd></div>
+                  <div><dt>Created</dt><dd>{formatDeviceDate(device.created_at)}</dd></div>
+                  <div><dt>Firmware</dt><dd>{device.firmware_version || 'Not reported'}</dd></div>
+                  <div><dt>Last seen</dt><dd>{formatLastSeen(device.last_seen)}</dd></div>
+                  <div><dt>Status</dt><dd className={online ? 'green-text' : 'red-text'}>{online ? 'Online' : 'Offline'}</dd></div>
+                  <div><dt>Device ID</dt><dd>#{device.id}</dd></div>
+                </dl>
               </div>
 
-              <div className="device-card-content">
-                <h3>{device.name}</h3>
-                <p>{device.location}</p>
-
-                <div className="device-hardware">
-                  <span>Hardware</span>
-                  <strong>{device.type}</strong>
+              <div className="device-card-actions">
+                <button
+                  className={selected ? 'device-button selected' : 'device-button'}
+                  onClick={() => setSelectedDeviceId(String(device.id))}
+                >
+                  {selected ? <><i />Currently selected</> : <>Use this monitor <span>→</span></>}
+                </button>
+                <div className="device-management-actions">
+                  <button type="button" onClick={() => onRenameDevice(device)}>Rename</button>
+                  <button className="danger" type="button" onClick={() => onDeleteDevice(device)}>Delete</button>
+                </div>
+                <div className="device-future-actions" aria-label="Future device controls">
+                  <button type="button" disabled>Rotate API key <span>Soon</span></button>
+                  <button type="button" disabled>Disable device <span>Soon</span></button>
                 </div>
               </div>
-
-              <button
-                className={selected ? 'device-button selected' : 'device-button'}
-                onClick={() => setSelectedDeviceId(device.id)}
-              >
-                {selected ? 'Currently selected' : 'Select device'}
-              </button>
             </article>
           )
         })}
       </section>
 
-      <p className="page-note">
-        The Study Desk Sensor is an offline demonstration device. Backend
-        device IDs will enable real multi-device support.
-      </p>
+      {devices.length === 0 && (
+        <section className="device-empty-state">
+          <span>SD</span>
+          <div>
+            <h2>No monitors connected.</h2>
+            <p>Create your first Smart Dorm monitor.</p>
+            <button className="devices-add-button" type="button" onClick={onAddDevice}>
+              <span aria-hidden="true">+</span>
+              Add Device
+            </button>
+          </div>
+        </section>
+      )}
+
+      <aside className="device-enrollment-note">
+        <span>CONNECTING NEW HARDWARE</span>
+        <p>A device key is shown once when a monitor is created. Add it to your ESP32 firmware before uploading.</p>
+        <strong>One-time secure key <i>✓</i></strong>
+      </aside>
     </PageContainer>
   )
 }
 
-function SystemPage() {
-  const technologies = [
-    ['Frontend', 'React + Recharts'],
-    ['Backend', 'FastAPI REST API'],
-    ['Database', 'PostgreSQL + SQLAlchemy'],
-    ['Embedded hardware', 'ESP32 + OLED'],
-    ['Communication', 'Wi-Fi + HTTP + JSON'],
-    ['Sensors', 'Temperature, humidity, light, and noise']
+function SettingsPage({
+  currentUser,
+  selectedDevice,
+  deviceOnline,
+  lastSuccessfulFetch
+}) {
+  const pipeline = [
+    ['ESP32 monitor', deviceOnline ? 'Transmitting' : 'Awaiting signal', deviceOnline],
+    ['FastAPI service', 'Authenticated', true],
+    ['PostgreSQL history', 'Persistent storage', true],
+    ['React workspace', 'Current session', true]
   ]
 
   return (
     <PageContainer>
-      <CenteredPageHeading
-        eyebrow="SYSTEM"
-        title="Architecture and technology"
-        description="The connected components powering Smart Dorm Assistant."
-      />
-
-      <section className="system-flow">
-        <SystemNode title="Sensors" subtitle="Physical environment" />
-        <span className="flow-arrow">→</span>
-        <SystemNode title="ESP32" subtitle="Embedded firmware" />
-        <span className="flow-arrow">→</span>
-        <SystemNode title="FastAPI" subtitle="REST backend" />
-        <span className="flow-arrow">→</span>
-        <SystemNode title="PostgreSQL" subtitle="Persistent storage" />
-        <span className="flow-arrow">→</span>
-        <SystemNode title="React" subtitle="Live dashboard" />
+      <section className="settings-heading">
+        <div>
+          <p className="eyebrow">WORKSPACE SETTINGS</p>
+          <h1>Account and<br />system health.</h1>
+        </div>
+        <span className="settings-health"><i />Services operational</span>
       </section>
 
-      <section className="system-grid">
-        {technologies.map(([title, value], index) => (
-          <article
-            className="system-card stagger-card"
-            style={{ animationDelay: `${index * 70}ms` }}
-            key={title}
-          >
-            <span>{title}</span>
-            <strong>{value}</strong>
-          </article>
-        ))}
+      <section className="settings-layout">
+        <article className="settings-account">
+          <p className="eyebrow">SIGNED-IN ACCOUNT</p>
+          <div className="settings-avatar">{getInitials(currentUser?.username)}</div>
+          <h2>{currentUser?.username || 'User'}</h2>
+          <p>{currentUser?.email || 'Signed in'}</p>
+          <dl>
+            <div><dt>Session</dt><dd>JWT authenticated</dd></div>
+            <div><dt>Data access</dt><dd>Account scoped</dd></div>
+            <div><dt>Active device</dt><dd>{selectedDevice?.name || 'None selected'}</dd></div>
+            <div><dt>Last sync</dt><dd>{formatTime(lastSuccessfulFetch)}</dd></div>
+          </dl>
+        </article>
+
+        <div className="settings-pipeline">
+          <header><span>SYSTEM PATH</span><span>Live diagnostics</span></header>
+          {pipeline.map(([title, copy, healthy], index) => (
+            <article key={title}>
+              <span>{String(index + 1).padStart(2, '0')}</span>
+              <i className={healthy ? 'healthy' : ''} />
+              <div><strong>{title}</strong><small>{copy}</small></div>
+              <em>{healthy ? 'Ready' : 'Offline'}</em>
+            </article>
+          ))}
+        </div>
+      </section>
+
+      <section className="settings-security">
+        <div><span>AUTHENTICATION</span><strong>Hashed passwords + JWT</strong></div>
+        <div><span>DEVICE ACCESS</span><strong>Per-device API key</strong></div>
+        <div><span>TRANSPORT</span><strong>HTTP / JSON on local network</strong></div>
       </section>
     </PageContainer>
   )
@@ -825,80 +1151,17 @@ function PageContainer({ children }) {
   return <div className="page-container">{children}</div>
 }
 
-function CenteredPageHeading({ eyebrow, title, description }) {
-  return (
-    <section className="centered-page-heading">
-      <p className="eyebrow">{eyebrow}</p>
-      <h1>{title}</h1>
-      <p>{description}</p>
-    </section>
-  )
-}
-
-function SummaryValue({ label, value, className = '' }) {
-  return (
-    <div>
-      <span>{label}</span>
-      <strong className={className}>{value}</strong>
-    </div>
-  )
-}
-
 function MetricCard({ label, value, detail, icon, tone }) {
+  const pending = value === '—'
+
   return (
-    <article className="metric-card stagger-card">
+    <article className={`metric-card stagger-card ${pending ? 'is-loading' : ''}`} aria-busy={pending}>
       <div className={`metric-icon ${tone}`}>{icon}</div>
 
       <div>
         <span>{label}</span>
-        <strong>{value}</strong>
+        <strong>{pending ? <i className="skeleton-line" /> : value}</strong>
         <p>{detail}</p>
-      </div>
-    </article>
-  )
-}
-
-function FocusScoreCard({ score }) {
-  const label =
-    score >= 80 ? 'Excellent' : score >= 60 ? 'Fair' : 'Needs attention'
-
-  return (
-    <article className="panel-card stagger-card">
-      <div className="panel-heading">
-        <div>
-          <p className="eyebrow">STUDY ENVIRONMENT</p>
-          <h3>Focus Score</h3>
-        </div>
-
-        <span className="score-label">{label}</span>
-      </div>
-
-      <div className="score-content">
-        <div
-          className="score-ring"
-          style={{
-            background: `conic-gradient(#38bdf8 ${
-              score * 3.6
-            }deg, #243047 0deg)`
-          }}
-        >
-          <div>
-            <strong>{score}</strong>
-            <span>/100</span>
-          </div>
-        </div>
-
-        <div>
-          <h4>
-            {score >= 80
-              ? 'Your room is ready for focused work.'
-              : 'A few adjustments may improve focus.'}
-          </h4>
-
-          <p>
-            The score combines temperature, humidity, lighting, and noise.
-          </p>
-        </div>
       </div>
     </article>
   )
@@ -930,11 +1193,11 @@ function RecommendationsCard({ recommendations }) {
   )
 }
 
-function Chart({ title, subtitle, data, dataKey, stroke, unit }) {
+function Chart({ title, subtitle, data, dataKey, stroke, unit, featured = false }) {
   const recentData = Array.isArray(data) ? data.slice(-30) : []
 
   return (
-    <article className="chart-card stagger-card">
+    <article className={`chart-card stagger-card ${featured ? 'is-featured' : ''}`}>
       <div className="chart-heading">
         <div>
           <h3>{title}</h3>
@@ -945,7 +1208,7 @@ function Chart({ title, subtitle, data, dataKey, stroke, unit }) {
       </div>
 
       <div className="chart-container">
-        <ResponsiveContainer width="100%" height="100%">
+        <ResponsiveContainer width="100%" height="100%" minWidth={0}>
           <LineChart data={recentData}>
             <CartesianGrid
               strokeDasharray="4 4"
@@ -969,9 +1232,9 @@ function Chart({ title, subtitle, data, dataKey, stroke, unit }) {
 
             <Tooltip
               contentStyle={{
-                background: '#101827',
-                border: '1px solid #334155',
-                borderRadius: '12px',
+                background: '#11151b',
+                border: '1px solid rgba(255,255,255,.14)',
+                borderRadius: '10px',
                 color: '#f8fafc'
               }}
               formatter={value => [`${value}${unit}`, title]}
@@ -999,29 +1262,6 @@ function DetailCard({ label, value }) {
       <span>{label}</span>
       <strong>{value}</strong>
     </article>
-  )
-}
-
-function SystemNode({ title, subtitle }) {
-  return (
-    <article className="system-node">
-      <strong>{title}</strong>
-      <span>{subtitle}</span>
-    </article>
-  )
-}
-
-function EmptyDeviceState({ device }) {
-  return (
-    <section className="empty-device">
-      <div>⌁</div>
-      <p className="eyebrow">DEVICE OFFLINE</p>
-      <h1>{device.name}</h1>
-      <p>
-        Connect another ESP32 and register its device ID to begin receiving
-        data.
-      </p>
-    </section>
   )
 }
 
@@ -1132,13 +1372,55 @@ function createRecommendations(data) {
   ]
 }
 
+function getInitials(name) {
+  if (!name) return 'U'
+
+  return name
+    .trim()
+    .split(/\s+/)
+    .slice(0, 2)
+    .map(part => part[0]?.toUpperCase())
+    .join('') || 'U'
+}
+
+function isDeviceOnline(device, now = Date.now()) {
+  if (!device?.last_seen) return false
+  const lastSeen = new Date(device.last_seen).getTime()
+  return Number.isFinite(lastSeen) && now - lastSeen < 30000
+}
+
+function formatDeviceDate(value) {
+  if (!value) return 'Unknown'
+  const date = new Date(value)
+  if (Number.isNaN(date.getTime())) return 'Unknown'
+  return date.toLocaleDateString([], {
+    month: 'short',
+    day: 'numeric',
+    year: 'numeric'
+  })
+}
+
+function formatLastSeen(value) {
+  if (!value) return 'Never'
+  const date = new Date(value)
+  if (Number.isNaN(date.getTime())) return 'Never'
+  return date.toLocaleString([], {
+    month: 'short',
+    day: 'numeric',
+    hour: 'numeric',
+    minute: '2-digit'
+  })
+}
+
 function formatValue(value, suffix = '') {
+  if (value === null || value === undefined || value === '') return '—'
   const number = Number(value)
   if (!Number.isFinite(number)) return '—'
   return `${number.toFixed(1)}${suffix}`
 }
 
 function formatNumber(value) {
+  if (value === null || value === undefined || value === '') return '—'
   const number = Number(value)
   if (!Number.isFinite(number)) return '—'
 

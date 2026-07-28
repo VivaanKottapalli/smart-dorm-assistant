@@ -27,3 +27,6 @@ dist/
 # ==========================
 .DS_Store
 Thumbs.db
+backend/test.db
+backend/runtime-smoke.db
+esp32/secrets.h
