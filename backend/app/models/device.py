@@ -1,0 +1,61 @@
+from sqlalchemy import BigInteger, Boolean, Column, DateTime, ForeignKey, Integer, String
+from sqlalchemy.orm import relationship
+
+from app.config import settings
+from app.database import Base
+from app.utils.datetime import utc_now
+
+
+class Device(Base):
+    __tablename__ = "devices"
+
+    id = Column(Integer, primary_key=True)
+    name = Column(String(100), nullable=False)
+    location = Column(String(200), nullable=False, default="")
+    device_type = Column(String(50), nullable=False, default="ESP32")
+    firmware_version = Column(String(100), nullable=True)
+    api_key_hash = Column(String(64), unique=True, nullable=False, index=True)
+    api_key_prefix = Column(String(16), nullable=True)
+    is_enabled = Column(Boolean, nullable=False, default=True)
+    owner_id = Column(
+        Integer,
+        ForeignKey("users.id", ondelete="CASCADE"),
+        nullable=False,
+        index=True,
+    )
+    last_seen = Column(DateTime(timezone=True), nullable=True)
+    wifi_rssi = Column(Integer, nullable=True)
+    uptime_seconds = Column(BigInteger, nullable=True)
+    created_at = Column(DateTime(timezone=True), default=utc_now, nullable=False)
+    updated_at = Column(
+        DateTime(timezone=True),
+        default=utc_now,
+        onupdate=utc_now,
+        nullable=False,
+    )
+
+    owner = relationship("User", back_populates="devices")
+    readings = relationship(
+        "SensorReading",
+        back_populates="device",
+        cascade="all, delete-orphan",
+        passive_deletes=True,
+    )
+
+    @property
+    def status(self) -> str:
+        if not self.is_enabled:
+            return "disabled"
+        if self.last_seen is None:
+            return "never_connected"
+        last_seen = self.last_seen
+        if last_seen.tzinfo is None:
+            from datetime import timezone
+
+            last_seen = last_seen.replace(tzinfo=timezone.utc)
+        age_seconds = (utc_now() - last_seen).total_seconds()
+        return (
+            "online"
+            if age_seconds < settings.device_online_threshold_seconds
+            else "offline"
+        )

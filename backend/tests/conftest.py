@@ -10,9 +10,9 @@ os.environ["ENVIRONMENT"] = "test"
 
 import pytest
 from fastapi.testclient import TestClient
-from database import engine
-from models import Base
-from main import app
+from app.database import engine
+from app.main import app
+from app.models import Base
 
 
 @pytest.fixture(autouse=True)

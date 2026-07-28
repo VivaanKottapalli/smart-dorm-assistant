@@ -4,11 +4,7 @@ React/Vite dashboard, FastAPI API, PostgreSQL storage, and ESP32 sensor ingestio
 
 ## Local setup (PowerShell)
 
-Start PostgreSQL (example with Docker):
-
-```powershell
-docker run --name smart-dorm-postgres -e POSTGRES_PASSWORD=postgres -e POSTGRES_DB=smart_dorm -p 5432:5432 -d postgres:16
-```
+Start a local PostgreSQL service and create an empty `smart_dorm` database.
 
 Backend:
 
@@ -18,14 +14,12 @@ Copy-Item .env.example .env
 python -m venv venv
 .\venv\Scripts\Activate.ps1
 python -m pip install -r requirements.txt
-psql "$env:DATABASE_URL" -f migration.sql
+python -m alembic upgrade head
 uvicorn main:app --reload --host 0.0.0.0 --port 8010
 ```
 
-If `DATABASE_URL` is only stored in `backend/.env`, pass its value directly to
-`psql` or run the SQL in your PostgreSQL client. New databases are also created
-from the SQLAlchemy metadata at startup; existing databases must apply
-`backend/migration.sql`.
+The API intentionally does not create or change tables at startup. Alembic owns
+schema changes.
 
 Frontend (a second terminal):
 
@@ -96,6 +90,7 @@ for the authenticated dashboard.
 cd backend
 .\venv\Scripts\Activate.ps1
 pytest -q
+python -m alembic current
 
 cd ..\frontend
 npm run lint
@@ -105,7 +100,97 @@ npm run build
 With the backend running, verify:
 
 - `http://127.0.0.1:8010/health`
+- `http://127.0.0.1:8010/ready`
 - `http://127.0.0.1:8010/docs`
+
+## Backend architecture
+
+The compatibility entry point remains `backend/main.py`, so existing launch
+commands keep working. Application code is organized under `backend/app/`:
+
+```text
+app/
+  main.py            app creation, middleware, health, readiness
+  config.py          validated environment settings
+  database.py        engine and session factory
+  dependencies.py    database and current-user dependencies
+  security.py        password, JWT, and device-key primitives
+  exceptions.py      normalized API errors
+  models/            User, Device, SensorReading
+  schemas/           auth, device, and reading contracts
+  routers/           HTTP endpoints
+  services/          transactions and business rules
+  utils/             UTC and validation helpers
+```
+
+`User.devices` and `Device.readings` are bidirectional relationships. Both
+foreign keys use deliberate delete cascades. Passwords use bcrypt. Device keys
+contain high-entropy random data, but PostgreSQL stores only their SHA-256
+digest and a non-secret short prefix.
+
+## Environment configuration
+
+Copy `backend/.env.example` to `backend/.env`. Required values are
+`DATABASE_URL` and `JWT_SECRET_KEY`. Other settings control JWT lifetime,
+CORS origins, environment, log level, and the online threshold. Production
+startup rejects a short JWT secret or missing explicit CORS origins.
+
+## Migrations
+
+Fresh empty database:
+
+```powershell
+cd backend
+python -m alembic upgrade head
+```
+
+This repository originally created its development tables without Alembic. For
+an existing pre-Alembic database only, preserve the data with this one-time
+baseline:
+
+```powershell
+# Apply the idempotent compatibility SQL with your PostgreSQL client.
+psql "<database-url>" -f migration.sql
+python -m alembic stamp 0002_phase2_device_fields
+python -m alembic upgrade head
+```
+
+Use `python -m alembic current` to inspect the current revision. Never stamp an
+empty database; run `upgrade head` instead. The normalization migration can
+automatically backfill legacy unowned readings only when one existing device is
+unambiguous. Otherwise set `LEGACY_READING_DEVICE_ID` to the intended existing
+device ID and rerun the upgrade.
+
+## Reading APIs
+
+- `GET /devices/{id}/readings` supports `limit` (default 100, maximum 500),
+  `offset`, `from`, `to`, and `order=asc|desc`.
+- `GET /devices/{id}/readings/latest` returns one reading or `null`.
+- `GET /devices/{id}/readings/summary` uses SQL aggregation for latest,
+  averages, minimums, maximums, and count.
+- The existing `/history` and `/stats` routes remain compatible with the
+  dashboard.
+
+`from` and `to` accept ISO-8601 timestamps. Every route verifies ownership
+before querying and no history route returns an unlimited result set.
+
+## Error responses
+
+API failures use one shape:
+
+```json
+{
+  "error": {
+    "code": "DEVICE_NOT_FOUND",
+    "message": "The requested device could not be found.",
+    "details": null
+  }
+}
+```
+
+Validation errors keep safe field locations and messages without echoing
+passwords, tokens, or device keys. `/health` checks the application process;
+`/ready` additionally checks database connectivity.
 
 ## ESP32
 

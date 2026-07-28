@@ -64,8 +64,17 @@ export function getApiErrorMessage(error) {
     network: 'The Smart Dorm API is offline. Start FastAPI, then retry.',
     timeout: 'The Smart Dorm API took too long to respond. Please retry.',
     session_expired: 'Your session expired. Please sign in again.',
+    invalid_token: 'Your session expired. Please sign in again.',
     permission_denied: 'This device belongs to a different account.',
+    device_forbidden: 'This device belongs to a different account.',
     not_found: 'The selected device no longer exists.',
+    device_not_found: 'The selected device no longer exists.',
+    device_disabled: 'This device is disabled. Re-enable it before sending readings.',
+    validation_error: 'Check the highlighted values and try again.',
+    account_conflict: 'That email address or username is already registered.',
+    device_conflict: 'The device could not be saved because of a conflict.',
+    invalid_time_range: 'Choose a valid start and end time.',
+    not_ready: 'The Smart Dorm database is temporarily unavailable.',
     rate_limited: 'Too many requests. Wait a moment, then retry.',
     aborted: ''
   }

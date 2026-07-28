@@ -1,7 +1,8 @@
 # Authentication setup
 
 1. Copy `.env.example` to `.env` and set your real PostgreSQL URL and JWT secret.
-2. If you already have `sensor_readings`, run `migration.sql` once. For a new database, `create_all()` creates the tables.
+2. For a new database, run `python -m alembic upgrade head`. For a pre-Alembic
+   database, follow the baseline instructions in the root README.
 3. Install packages: `pip install -r requirements.txt`
 4. Start: `uvicorn main:app --reload --host 0.0.0.0 --port 8010`
 

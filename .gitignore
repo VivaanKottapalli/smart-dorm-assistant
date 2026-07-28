@@ -10,6 +10,8 @@ __pycache__/
 # Environment variables
 .env
 .env.*
+!.env.example
+!**/.env.example
 
 # ==========================
 # React / Node
@@ -30,4 +32,6 @@ dist/
 Thumbs.db
 backend/test.db
 backend/runtime-smoke.db
+backend/*-smoke.db
+backend/migration-*-smoke*.db
 esp32/secrets.h

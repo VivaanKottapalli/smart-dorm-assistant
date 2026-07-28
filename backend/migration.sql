@@ -35,6 +35,10 @@ DO $$ BEGIN
 EXCEPTION WHEN duplicate_object THEN NULL;
 END $$;
 CREATE INDEX IF NOT EXISTS ix_sensor_readings_device_id ON sensor_readings(device_id);
+CREATE INDEX IF NOT EXISTS ix_devices_owner_id ON devices(owner_id);
+CREATE INDEX IF NOT EXISTS ix_sensor_readings_timestamp ON sensor_readings(timestamp);
+CREATE INDEX IF NOT EXISTS ix_sensor_readings_device_timestamp
+    ON sensor_readings(device_id, timestamp);
 
 -- Before enforcing NOT NULL, assign or remove any legacy readings with no device.
 DO $$ BEGIN

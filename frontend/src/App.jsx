@@ -1261,7 +1261,13 @@ function Chart({ title, subtitle, data, dataKey, stroke, unit, featured = false 
       </div>
 
       <div className="chart-container">
-        <ResponsiveContainer width="100%" height="100%" minWidth={0}>
+        <ResponsiveContainer
+          width="100%"
+          height="100%"
+          minWidth={1}
+          minHeight={1}
+          initialDimension={{ width: 800, height: featured ? 390 : 320 }}
+        >
           <LineChart data={recentData}>
             <CartesianGrid
               strokeDasharray="4 4"
