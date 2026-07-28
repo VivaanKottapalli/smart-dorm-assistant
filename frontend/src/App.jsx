@@ -16,8 +16,9 @@ import { useReducedMotion } from './hooks/useReducedMotion'
 import {
   AddDeviceModal,
   DeleteDeviceModal,
+  DeviceActionModal,
   DeviceKeyModal,
-  RenameDeviceModal
+  EditDeviceModal
 } from './components/DeviceOnboarding'
 
 import {
@@ -64,8 +65,9 @@ function App() {
   const [statusNow, setStatusNow] = useState(() => Date.now())
   const [addDeviceOpen, setAddDeviceOpen] = useState(false)
   const [createdDeviceCredentials, setCreatedDeviceCredentials] = useState(null)
-  const [renamingDevice, setRenamingDevice] = useState(null)
+  const [editingDevice, setEditingDevice] = useState(null)
   const [deletingDevice, setDeletingDevice] = useState(null)
+  const [deviceAction, setDeviceAction] = useState(null)
 
   const selectedDevice = devices.find(
     device => String(device.id) === String(selectedDeviceId)
@@ -86,9 +88,10 @@ function App() {
     return createRecommendations(latest)
   }, [latest])
 
-  const deviceOnline = useMemo(() => {
-    return isDeviceOnline(selectedDevice, statusNow)
+  const deviceStatus = useMemo(() => {
+    return getDeviceStatus(selectedDevice, statusNow)
   }, [selectedDevice, statusNow])
+  const deviceOnline = deviceStatus.state === 'online'
 
   const fetchData = useCallback(async signal => {
     if (!authenticated || !selectedDeviceId) return
@@ -136,8 +139,9 @@ function App() {
     setAuthenticated(false)
     setCreatedDeviceCredentials(null)
     setAddDeviceOpen(false)
-    setRenamingDevice(null)
+    setEditingDevice(null)
     setDeletingDevice(null)
+    setDeviceAction(null)
     navigate('/login', { replace: true })
   }, [navigate])
 
@@ -177,17 +181,48 @@ function App() {
     return created
   }, [clearDeviceData])
 
-  const handleRenameDevice = useCallback(async (deviceId, name) => {
+  const handleEditDevice = useCallback(async (deviceId, values) => {
     const updated = await apiRequest(`/devices/${deviceId}`, {
       method: 'PATCH',
-      body: JSON.stringify({ name })
+      body: JSON.stringify(values)
     })
     setDevices(current => current.map(device =>
       device.id === updated.id ? updated : device
     ))
-    setRenamingDevice(null)
+    setEditingDevice(null)
     return updated
   }, [])
+
+  const handleRotateDeviceKey = useCallback(async deviceId => {
+    const rotated = await apiRequest(`/devices/${deviceId}/rotate-key`, {
+      method: 'POST'
+    })
+    const refreshed = await apiRequest(`/devices/${deviceId}`)
+    setDevices(current => current.map(device =>
+      device.id === refreshed.id ? refreshed : device
+    ))
+    setDeviceAction(null)
+    setCreatedDeviceCredentials({
+      name: rotated.name,
+      apiKey: rotated.api_key,
+      eyebrow: 'KEY ROTATED',
+      title: 'New device key created'
+    })
+    return rotated
+  }, [])
+
+  const handleSetDeviceEnabled = useCallback(async deviceId => {
+    const action = deviceAction?.action
+    const updated = await apiRequest(
+      `/devices/${deviceId}/${action === 'enable' ? 'enable' : 'disable'}`,
+      { method: 'POST' }
+    )
+    setDevices(current => current.map(device =>
+      device.id === updated.id ? updated : device
+    ))
+    setDeviceAction(null)
+    return updated
+  }, [deviceAction])
 
   const handleDeleteDevice = useCallback(async deviceId => {
     await apiRequest(`/devices/${deviceId}`, { method: 'DELETE' })
@@ -306,7 +341,7 @@ function App() {
             devices={devices}
             selectedDeviceId={selectedDeviceId}
             setSelectedDeviceId={setSelectedDeviceId}
-            deviceOnline={deviceOnline}
+            deviceStatus={deviceStatus}
             onAddDevice={() => setAddDeviceOpen(true)}
           />
 
@@ -323,6 +358,7 @@ function App() {
               <DashboardPage
                 selectedDevice={selectedDevice}
                 deviceOnline={deviceOnline}
+                deviceStatus={deviceStatus}
                 loading={loading}
                 error={error}
                 latest={latest}
@@ -333,7 +369,6 @@ function App() {
                 alert={alert}
                 recommendations={recommendations}
                 history={history}
-                lastSuccessfulFetch={lastSuccessfulFetch}
                 refresh={fetchData}
                 currentUser={currentUser}
                 onAddDevice={() => setAddDeviceOpen(true)}
@@ -354,7 +389,8 @@ function App() {
                 setSelectedDeviceId={setSelectedDeviceId}
                 statusNow={statusNow}
                 onAddDevice={() => setAddDeviceOpen(true)}
-                onRenameDevice={setRenamingDevice}
+                onEditDevice={setEditingDevice}
+                onDeviceAction={(device, action) => setDeviceAction({ device, action })}
                 onDeleteDevice={setDeletingDevice}
               />
             )}
@@ -380,11 +416,20 @@ function App() {
         credentials={createdDeviceCredentials}
         onDone={() => setCreatedDeviceCredentials(null)}
       />
-      <RenameDeviceModal
-        key={renamingDevice?.id || 'rename-closed'}
-        device={renamingDevice}
-        onClose={() => setRenamingDevice(null)}
-        onRename={handleRenameDevice}
+      <EditDeviceModal
+        key={editingDevice?.id || 'edit-closed'}
+        device={editingDevice}
+        onClose={() => setEditingDevice(null)}
+        onSave={handleEditDevice}
+      />
+      <DeviceActionModal
+        key={`${deviceAction?.action || 'action'}-${deviceAction?.device?.id || 'closed'}`}
+        device={deviceAction?.device}
+        action={deviceAction?.action}
+        onClose={() => setDeviceAction(null)}
+        onConfirm={deviceAction?.action === 'rotate'
+          ? handleRotateDeviceKey
+          : handleSetDeviceEnabled}
       />
       <DeleteDeviceModal
         key={deletingDevice?.id || 'delete-closed'}
@@ -684,7 +729,7 @@ function Topbar({
   devices,
   selectedDeviceId,
   setSelectedDeviceId,
-  deviceOnline,
+  deviceStatus,
   onAddDevice
 }) {
   const hasSelectedDevice = Boolean(selectedDeviceId)
@@ -697,13 +742,9 @@ function Topbar({
       </div>
 
       <div className="topbar-actions">
-        <div className={deviceOnline ? 'status online' : 'status offline'}>
+        <div className={`status ${deviceStatus.state}`}>
           <span />
-          {deviceOnline
-            ? 'Device online'
-            : hasSelectedDevice
-              ? 'Device offline'
-              : 'No device selected'}
+          {hasSelectedDevice ? `Device ${deviceStatus.label.toLowerCase()}` : 'No device selected'}
         </div>
 
         <select
@@ -729,6 +770,7 @@ function Topbar({
 function DashboardPage({
   selectedDevice,
   deviceOnline,
+  deviceStatus,
   loading,
   error,
   latest,
@@ -739,7 +781,6 @@ function DashboardPage({
   alert,
   recommendations,
   history,
-  lastSuccessfulFetch,
   refresh,
   currentUser,
   onAddDevice
@@ -786,6 +827,11 @@ function DashboardPage({
       {!loading && !error && !latest && (
         <div className="error-banner">No sensor readings yet.</div>
       )}
+      {selectedDevice.is_enabled === false && (
+        <div className="error-banner">
+          This device is disabled. Historical readings remain available, but new ingestion is blocked.
+        </div>
+      )}
 
       <section className="dashboard-hero stagger-card">
         <div className="dashboard-score">
@@ -806,8 +852,8 @@ function DashboardPage({
           <h3>{selectedDevice.name}</h3>
           <p>{selectedDevice.location || 'No location set'} · ESP32 Environment Monitor</p>
           <dl>
-            <div><dt>Status</dt><dd className={deviceOnline ? 'green-text' : 'red-text'}>{deviceOnline ? 'Online' : 'Offline'}</dd></div>
-            <div><dt>Last sync</dt><dd>{formatTime(lastSuccessfulFetch)}</dd></div>
+            <div><dt>Status</dt><dd className={deviceOnline ? 'green-text' : 'red-text'}>{deviceStatus.label}</dd></div>
+            <div><dt>Last seen</dt><dd>{formatLastSeen(selectedDevice.last_seen)}</dd></div>
             <div><dt>Readings</dt><dd>{formatNumber(stats?.count)}</dd></div>
           </dl>
         </div>
@@ -991,7 +1037,8 @@ function DevicesPage({
   setSelectedDeviceId,
   statusNow,
   onAddDevice,
-  onRenameDevice,
+  onEditDevice,
+  onDeviceAction,
   onDeleteDevice
 }) {
   return (
@@ -1010,7 +1057,7 @@ function DevicesPage({
 
       <section className="devices-workbench">
         {devices.map((device, index) => {
-          const online = isDeviceOnline(device, statusNow)
+          const deviceStatus = getDeviceStatus(device, statusNow)
           const selected = String(device.id) === String(selectedDeviceId)
 
           return (
@@ -1028,9 +1075,9 @@ function DevicesPage({
                 <small>{device.device_type || 'ESP32'} / UNIT {String(index + 1).padStart(2, '0')}</small>
               </div>
               <div className="device-card-content">
-                <div className={online ? 'status online' : 'status offline'}>
+                <div className={`status ${deviceStatus.state}`}>
                   <span />
-                  {online ? 'Online' : 'Offline'}
+                  {deviceStatus.label}
                 </div>
                 <h3>{device.name}</h3>
                 <p>{device.location || 'No room assigned'}</p>
@@ -1039,8 +1086,8 @@ function DevicesPage({
                   <div><dt>Created</dt><dd>{formatDeviceDate(device.created_at)}</dd></div>
                   <div><dt>Firmware</dt><dd>{device.firmware_version || 'Not reported'}</dd></div>
                   <div><dt>Last seen</dt><dd>{formatLastSeen(device.last_seen)}</dd></div>
-                  <div><dt>Status</dt><dd className={online ? 'green-text' : 'red-text'}>{online ? 'Online' : 'Offline'}</dd></div>
-                  <div><dt>Device ID</dt><dd>#{device.id}</dd></div>
+                  <div><dt>Wi-Fi signal</dt><dd>{formatWifiRssi(device.wifi_rssi)}</dd></div>
+                  <div><dt>Uptime</dt><dd>{formatUptime(device.uptime_seconds)}</dd></div>
                 </dl>
               </div>
 
@@ -1052,12 +1099,18 @@ function DevicesPage({
                   {selected ? <><i />Currently selected</> : <>Use this monitor <span>→</span></>}
                 </button>
                 <div className="device-management-actions">
-                  <button type="button" onClick={() => onRenameDevice(device)}>Rename</button>
+                  <button type="button" onClick={() => onEditDevice(device)}>Edit</button>
+                  <button type="button" onClick={() => onDeviceAction(device, 'rotate')}>Rotate key</button>
+                  <button
+                    type="button"
+                    onClick={() => onDeviceAction(
+                      device,
+                      device.is_enabled === false ? 'enable' : 'disable'
+                    )}
+                  >
+                    {device.is_enabled === false ? 'Enable' : 'Disable'}
+                  </button>
                   <button className="danger" type="button" onClick={() => onDeleteDevice(device)}>Delete</button>
-                </div>
-                <div className="device-future-actions" aria-label="Future device controls">
-                  <button type="button" disabled>Rotate API key <span>Soon</span></button>
-                  <button type="button" disabled>Disable device <span>Soon</span></button>
                 </div>
               </div>
             </article>
@@ -1383,10 +1436,15 @@ function getInitials(name) {
     .join('') || 'U'
 }
 
-function isDeviceOnline(device, now = Date.now()) {
-  if (!device?.last_seen) return false
+function getDeviceStatus(device, now = Date.now()) {
+  if (!device) return { state: 'neutral', label: 'No device selected' }
+  if (device.is_enabled === false) return { state: 'disabled', label: 'Disabled' }
+  if (!device.last_seen) return { state: 'never', label: 'Never connected' }
   const lastSeen = new Date(device.last_seen).getTime()
-  return Number.isFinite(lastSeen) && now - lastSeen < 30000
+  if (!Number.isFinite(lastSeen)) return { state: 'never', label: 'Never connected' }
+  return now - lastSeen < 30000
+    ? { state: 'online', label: 'Online' }
+    : { state: 'offline', label: 'Offline' }
 }
 
 function formatDeviceDate(value) {
@@ -1401,15 +1459,34 @@ function formatDeviceDate(value) {
 }
 
 function formatLastSeen(value) {
-  if (!value) return 'Never'
+  if (!value) return 'Never connected'
   const date = new Date(value)
-  if (Number.isNaN(date.getTime())) return 'Never'
-  return date.toLocaleString([], {
-    month: 'short',
-    day: 'numeric',
-    hour: 'numeric',
-    minute: '2-digit'
-  })
+  if (Number.isNaN(date.getTime())) return 'Never connected'
+  const elapsedSeconds = Math.max(0, Math.floor((Date.now() - date.getTime()) / 1000))
+  if (elapsedSeconds < 10) return 'Just now'
+  if (elapsedSeconds < 60) return `${elapsedSeconds} seconds ago`
+  const minutes = Math.floor(elapsedSeconds / 60)
+  if (minutes < 60) return `${minutes} minute${minutes === 1 ? '' : 's'} ago`
+  const hours = Math.floor(minutes / 60)
+  if (hours < 24) return `${hours} hour${hours === 1 ? '' : 's'} ago`
+  const days = Math.floor(hours / 24)
+  return `${days} day${days === 1 ? '' : 's'} ago`
+}
+
+function formatWifiRssi(value) {
+  if (!Number.isFinite(value)) return 'Not reported'
+  const quality = value >= -55 ? 'Excellent' : value >= -67 ? 'Good' : value >= -75 ? 'Fair' : 'Weak'
+  return `${value} dBm · ${quality}`
+}
+
+function formatUptime(value) {
+  if (!Number.isFinite(value)) return 'Not reported'
+  const days = Math.floor(value / 86400)
+  const hours = Math.floor((value % 86400) / 3600)
+  const minutes = Math.floor((value % 3600) / 60)
+  if (days) return `${days}d ${hours}h`
+  if (hours) return `${hours}h ${minutes}m`
+  return `${minutes}m`
 }
 
 function formatValue(value, suffix = '') {

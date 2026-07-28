@@ -1,5 +1,5 @@
 from datetime import datetime, timezone
-from sqlalchemy import BigInteger, Column, DateTime, Float, ForeignKey, Integer, String
+from sqlalchemy import BigInteger, Boolean, Column, DateTime, Float, ForeignKey, Integer, String
 from sqlalchemy.orm import relationship
 from database import Base
 
@@ -23,9 +23,14 @@ class Device(Base):
     device_type = Column(String(50), nullable=False, default="ESP32")
     firmware_version = Column(String(100), nullable=True)
     api_key_hash = Column(String(64), unique=True, nullable=False, index=True)
+    api_key_prefix = Column(String(16), nullable=True)
+    is_enabled = Column(Boolean, nullable=False, default=True)
     owner_id = Column(Integer, ForeignKey("users.id", ondelete="CASCADE"), nullable=False)
     last_seen = Column(DateTime(timezone=True), nullable=True)
+    wifi_rssi = Column(Integer, nullable=True)
+    uptime_seconds = Column(BigInteger, nullable=True)
     created_at = Column(DateTime(timezone=True), default=utc_now, nullable=False)
+    updated_at = Column(DateTime(timezone=True), default=utc_now, onupdate=utc_now, nullable=False)
     owner = relationship("User", back_populates="devices")
     readings = relationship("SensorReading", back_populates="device", cascade="all, delete-orphan")
 

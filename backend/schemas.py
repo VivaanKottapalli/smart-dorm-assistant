@@ -39,6 +39,7 @@ class DeviceCreate(BaseModel):
 class DeviceUpdate(BaseModel):
     name: str | None = Field(default=None, min_length=1, max_length=100)
     location: str | None = Field(default=None, min_length=1, max_length=200)
+    device_type: Literal["ESP32"] | None = None
 
     @field_validator("name", "location")
     @classmethod
@@ -57,12 +58,23 @@ class DevicePublic(BaseModel):
     location: str
     device_type: str
     firmware_version: str | None
+    api_key_prefix: str | None
+    is_enabled: bool
     owner_id: int
     last_seen: datetime | None
+    wifi_rssi: int | None
+    uptime_seconds: int | None
     created_at: datetime
+    updated_at: datetime
 
 class DeviceCreated(DevicePublic):
     api_key: str
+
+class DeviceKeyRotated(BaseModel):
+    id: int
+    name: str
+    api_key: str
+    api_key_prefix: str
 
 class SensorData(BaseModel):
     model_config = ConfigDict(allow_inf_nan=False)
@@ -72,6 +84,7 @@ class SensorData(BaseModel):
     noise: float = Field(ge=0, le=200)
     wifi_rssi: int | None = Field(default=None, ge=-150, le=0)
     uptime_seconds: int | None = Field(default=None, ge=0)
+    firmware_version: str | None = Field(default=None, min_length=1, max_length=100)
 
 class SensorReadingPublic(BaseModel):
     model_config = ConfigDict(from_attributes=True)

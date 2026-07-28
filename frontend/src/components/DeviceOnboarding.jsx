@@ -259,8 +259,8 @@ export function DeviceKeyModal({ credentials, onDone }) {
     <ModalFrame
       open={Boolean(credentials)}
       onClose={handleDone}
-      eyebrow="DEVICE CREATED"
-      title="Device created successfully"
+      eyebrow={credentials?.eyebrow || 'DEVICE CREATED'}
+      title={credentials?.title || 'Device created successfully'}
       description={`${credentials?.name || 'Your monitor'} is ready to connect.`}
       dismissible={false}
     >
@@ -284,8 +284,10 @@ export function DeviceKeyModal({ credentials, onDone }) {
   )
 }
 
-export function RenameDeviceModal({ device, onClose, onRename }) {
+export function EditDeviceModal({ device, onClose, onSave }) {
   const [name, setName] = useState(device?.name || '')
+  const [location, setLocation] = useState(device?.location || '')
+  const [deviceType, setDeviceType] = useState(device?.device_type || 'ESP32')
   const [error, setError] = useState('')
   const [saving, setSaving] = useState(false)
 
@@ -298,14 +300,18 @@ export function RenameDeviceModal({ device, onClose, onRename }) {
 
   const handleSubmit = async event => {
     event.preventDefault()
-    if (!name.trim()) {
-      setError('Enter a name for this monitor.')
+    if (!name.trim() || !location.trim()) {
+      setError('Enter both a device name and location.')
       return
     }
     setSaving(true)
     setError('')
     try {
-      await onRename(device.id, name.trim())
+      await onSave(device.id, {
+        name: name.trim(),
+        location: location.trim(),
+        device_type: deviceType
+      })
     } catch (requestError) {
       setError(getApiErrorMessage(requestError))
       setSaving(false)
@@ -317,8 +323,8 @@ export function RenameDeviceModal({ device, onClose, onRename }) {
       open={Boolean(device)}
       onClose={closeModal}
       eyebrow="DEVICE SETTINGS"
-      title="Rename monitor"
-      description="Use a name that makes this monitor easy to recognize."
+      title="Edit monitor"
+      description="Keep the monitor identity and room assignment up to date."
       dismissible={!saving}
       size="compact"
     >
@@ -332,6 +338,24 @@ export function RenameDeviceModal({ device, onClose, onRename }) {
             autoComplete="off"
           />
         </label>
+        <label>
+          <span>Location</span>
+          <input
+            value={location}
+            onChange={event => setLocation(event.target.value)}
+            maxLength={200}
+            autoComplete="off"
+          />
+        </label>
+        <label>
+          <span>Device Type</span>
+          <select
+            value={deviceType}
+            onChange={event => setDeviceType(event.target.value)}
+          >
+            <option value="ESP32">ESP32</option>
+          </select>
+        </label>
         {error && <div className="device-modal__error" role="alert">{error}</div>}
         <footer className="device-modal__actions">
           <button type="button" className="device-secondary-action" onClick={closeModal} disabled={saving}>
@@ -339,7 +363,7 @@ export function RenameDeviceModal({ device, onClose, onRename }) {
           </button>
           <button type="submit" className="device-primary-action" disabled={saving}>
             {saving && <i className="device-button-spinner" aria-hidden="true" />}
-            <span>{saving ? 'Saving…' : 'Save name'}</span>
+            <span>{saving ? 'Saving…' : 'Save changes'}</span>
           </button>
         </footer>
       </form>
@@ -389,6 +413,82 @@ export function DeleteDeviceModal({ device, onClose, onDelete }) {
           <button type="button" className="device-danger-action" onClick={handleDelete} disabled={deleting}>
             {deleting && <i className="device-button-spinner" aria-hidden="true" />}
             <span>{deleting ? 'Deleting…' : 'Delete monitor'}</span>
+          </button>
+        </footer>
+      </div>
+    </ModalFrame>
+  )
+}
+
+export function DeviceActionModal({ device, action, onClose, onConfirm }) {
+  const [error, setError] = useState('')
+  const [saving, setSaving] = useState(false)
+  const content = {
+    rotate: {
+      eyebrow: 'SECURITY',
+      title: 'Rotate this API key?',
+      description: `The current key for ${device?.name || 'this monitor'} will stop working immediately.`,
+      copy: 'You will receive a new one-time key to copy into the ESP32 firmware.',
+      confirm: 'Rotate API key'
+    },
+    disable: {
+      eyebrow: 'DEVICE CONTROL',
+      title: 'Disable this monitor?',
+      description: `${device?.name || 'This monitor'} will remain in your account with its history intact.`,
+      copy: 'New sensor readings will be rejected until you re-enable the device.',
+      confirm: 'Disable monitor'
+    },
+    enable: {
+      eyebrow: 'DEVICE CONTROL',
+      title: 'Re-enable this monitor?',
+      description: `${device?.name || 'This monitor'} will be allowed to submit readings again.`,
+      copy: 'Its existing API key becomes active immediately.',
+      confirm: 'Enable monitor'
+    }
+  }[action]
+
+  const closeModal = () => {
+    if (saving) return
+    setError('')
+    onClose()
+  }
+
+  const handleConfirm = async () => {
+    setSaving(true)
+    setError('')
+    try {
+      await onConfirm(device.id)
+    } catch (requestError) {
+      setError(getApiErrorMessage(requestError))
+      setSaving(false)
+    }
+  }
+
+  return (
+    <ModalFrame
+      open={Boolean(device && content)}
+      onClose={closeModal}
+      eyebrow={content?.eyebrow}
+      title={content?.title}
+      description={content?.description}
+      dismissible={!saving}
+      size="compact"
+    >
+      <div className="device-delete-panel">
+        <p>{content?.copy}</p>
+        {error && <div className="device-modal__error" role="alert">{error}</div>}
+        <footer className="device-modal__actions">
+          <button type="button" className="device-secondary-action" onClick={closeModal} disabled={saving}>
+            Cancel
+          </button>
+          <button
+            type="button"
+            className={action === 'enable' ? 'device-primary-action' : 'device-danger-action'}
+            onClick={handleConfirm}
+            disabled={saving}
+          >
+            {saving && <i className="device-button-spinner" aria-hidden="true" />}
+            <span>{saving ? 'Saving…' : content?.confirm}</span>
           </button>
         </footer>
       </div>

@@ -69,7 +69,9 @@ def create_device(data: schemas.DeviceCreate, db: Session = Depends(get_db),
     raw_key = generate_device_api_key()
     device = models.Device(
         name=data.name, location=data.location, device_type=data.device_type,
-        api_key_hash=hash_device_api_key(raw_key), owner_id=user.id,
+        api_key_hash=hash_device_api_key(raw_key),
+        api_key_prefix=raw_key[:12],
+        owner_id=user.id,
     )
     db.add(device)
     try:
@@ -111,6 +113,51 @@ def update_device(device_id: int, data: schemas.DeviceUpdate,
     return device
 
 
+@app.post("/devices/{device_id}/rotate-key", response_model=schemas.DeviceKeyRotated)
+def rotate_device_key(device_id: int, db: Session = Depends(get_db),
+                      user: models.User = Depends(get_current_user)):
+    device = owned_device(db, user, device_id)
+    raw_key = generate_device_api_key()
+    device.api_key_hash = hash_device_api_key(raw_key)
+    device.api_key_prefix = raw_key[:12]
+    try:
+        db.commit()
+    except SQLAlchemyError:
+        db.rollback()
+        raise HTTPException(500, "The device key could not be rotated")
+    return {
+        "id": device.id,
+        "name": device.name,
+        "api_key": raw_key,
+        "api_key_prefix": device.api_key_prefix,
+    }
+
+
+def set_device_enabled(device_id: int, enabled: bool, db: Session,
+                       user: models.User) -> models.Device:
+    device = owned_device(db, user, device_id)
+    device.is_enabled = enabled
+    try:
+        db.commit()
+    except SQLAlchemyError:
+        db.rollback()
+        raise HTTPException(500, "The device state could not be updated")
+    db.refresh(device)
+    return device
+
+
+@app.post("/devices/{device_id}/enable", response_model=schemas.DevicePublic)
+def enable_device(device_id: int, db: Session = Depends(get_db),
+                  user: models.User = Depends(get_current_user)):
+    return set_device_enabled(device_id, True, db, user)
+
+
+@app.post("/devices/{device_id}/disable", response_model=schemas.DevicePublic)
+def disable_device(device_id: int, db: Session = Depends(get_db),
+                   user: models.User = Depends(get_current_user)):
+    return set_device_enabled(device_id, False, db, user)
+
+
 @app.delete("/devices/{device_id}", status_code=204)
 def delete_device(device_id: int, db: Session = Depends(get_db),
     user: models.User = Depends(get_current_user)):
@@ -141,9 +188,19 @@ def ingest(data: schemas.SensorData,
     if len(devices) != 1:
         raise HTTPException(401, "Invalid device API key")
     device = devices[0]
+    if not device.is_enabled:
+        raise HTTPException(403, "Device ingestion is disabled")
     now = datetime.now(timezone.utc)
-    reading = models.SensorReading(**data.model_dump(), device_id=device.id, timestamp=now)
+    reading = models.SensorReading(
+        **data.model_dump(exclude={"firmware_version"}),
+        device_id=device.id,
+        timestamp=now,
+    )
     device.last_seen = now
+    device.wifi_rssi = data.wifi_rssi
+    device.uptime_seconds = data.uptime_seconds
+    if data.firmware_version is not None:
+        device.firmware_version = data.firmware_version
     db.add(reading)
     try:
         db.commit()

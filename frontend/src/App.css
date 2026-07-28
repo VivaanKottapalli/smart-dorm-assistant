@@ -957,6 +957,17 @@ article,
   background: rgba(244, 63, 94, 0.1);
 }
 
+.status.never,
+.status.neutral {
+  color: #a7b0bb;
+  background: rgba(167, 176, 187, 0.09);
+}
+
+.status.disabled {
+  color: #d7b071;
+  background: rgba(215, 176, 113, 0.1);
+}
+
 .status > span {
   width: 6px;
   height: 6px;
@@ -4738,6 +4749,10 @@ article,
 }
 
 .device-management-actions button:last-child {
+  border-right: 0;
+}
+
+.device-management-actions button:nth-child(even) {
   border-right: 0;
 }
 

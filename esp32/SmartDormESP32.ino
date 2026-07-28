@@ -16,6 +16,11 @@
 Adafruit_SSD1306 display(SCREEN_WIDTH, SCREEN_HEIGHT, &Wire, OLED_RESET);
 DHT dht(DHTPIN, DHTTYPE);
 
+const char* firmwareVersion = "1.2.0";
+const unsigned long submissionIntervalMs = 5000;
+const unsigned long requestTimeoutMs = 5000;
+const int maxSubmitAttempts = 3;
+
 void showMessage(const String& line1, const String& line2 = "") {
   display.clearDisplay();
   display.setTextColor(SSD1306_WHITE);
@@ -112,27 +117,44 @@ void loop() {
   display.display();
 
   if (WiFi.status() == WL_CONNECTED) {
-    HTTPClient http;
-
-    http.begin(serverUrl);
-    http.addHeader("Content-Type", "application/json");
-    http.addHeader("X-Device-API-Key", deviceApiKey);
-
-    String json =
+    // Light and noise remain explicit placeholders until physical sensors are added.
+    const float simulatedLight = 0;
+    const float simulatedNoise = 0;
+    const String json =
       "{\"temperature\":" + String(temperatureF, 2) +
       ",\"humidity\":" + String(humidity, 2) +
-      ",\"light\":0,\"noise\":0}";
+      ",\"light\":" + String(simulatedLight, 0) +
+      ",\"noise\":" + String(simulatedNoise, 0) +
+      ",\"wifi_rssi\":" + String(WiFi.RSSI()) +
+      ",\"uptime_seconds\":" + String(millis() / 1000UL) +
+      ",\"firmware_version\":\"" + String(firmwareVersion) + "\"}";
 
-    int responseCode = http.POST(json);
+    int responseCode = -1;
+    for (int attempt = 0; attempt < maxSubmitAttempts; attempt++) {
+      HTTPClient http;
+      http.setTimeout(requestTimeoutMs);
+      http.begin(serverUrl);
+      http.addHeader("Content-Type", "application/json");
+      http.addHeader("X-Device-API-Key", deviceApiKey);
+      responseCode = http.POST(json);
+      http.end();
+
+      if (responseCode >= 200 && responseCode < 300) {
+        break;
+      }
+
+      if (attempt < maxSubmitAttempts - 1) {
+        const unsigned long backoffMs = 1000UL << attempt;
+        delay(backoffMs);
+      }
+    }
 
     Serial.print("HTTP Response: ");
     Serial.println(responseCode);
-
-    http.end();
   } else {
     Serial.println("WiFi disconnected. Reconnecting...");
     WiFi.reconnect();
   }
 
-  delay(5000);
+  delay(submissionIntervalMs);
 }

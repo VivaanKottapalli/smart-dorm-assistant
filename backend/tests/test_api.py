@@ -78,10 +78,15 @@ def test_device_creation_validation_rename_and_delete(client):
     renamed = client.patch(
         f"/devices/{created['id']}",
         headers=headers,
-        json={"name": "Focus Monitor"},
+        json={
+            "name": "Focus Monitor",
+            "location": "Library Desk",
+            "device_type": "ESP32",
+        },
     )
     assert renamed.status_code == 200
     assert renamed.json()["name"] == "Focus Monitor"
+    assert renamed.json()["location"] == "Library Desk"
     assert client.delete(
         f"/devices/{created['id']}", headers=headers
     ).status_code == 204
@@ -91,7 +96,15 @@ def test_device_creation_validation_rename_and_delete(client):
 def test_invalid_key_successful_ingestion_latest_and_stats(client):
     headers = auth_header(register(client))
     created = create_device(client, headers).json()
-    payload = {"temperature": 72, "humidity": 50, "light": 400, "noise": 30}
+    payload = {
+        "temperature": 72,
+        "humidity": 50,
+        "light": 400,
+        "noise": 30,
+        "wifi_rssi": -54,
+        "uptime_seconds": 86400,
+        "firmware_version": "1.2.0",
+    }
     assert client.post("/api/device/readings", headers={
         "X-Device-API-Key": "bad"
     }, json=payload).status_code == 401
@@ -101,6 +114,11 @@ def test_invalid_key_successful_ingestion_latest_and_stats(client):
     assert ingested.status_code == 201
     device_id = created["id"]
     assert ingested.json()["device_id"] == device_id
+    stored_device = client.get(f"/devices/{device_id}", headers=headers).json()
+    assert stored_device["wifi_rssi"] == -54
+    assert stored_device["uptime_seconds"] == 86400
+    assert stored_device["firmware_version"] == "1.2.0"
+    assert stored_device["last_seen"] is not None
     assert client.get(
         f"/devices/{device_id}/readings/latest", headers=headers
     ).json()["temperature"] == 72
@@ -140,3 +158,72 @@ def test_legacy_device_header_remains_compatible(client):
     )
     assert response.status_code == 201
     assert response.json()["device_id"] == created["id"]
+
+
+def test_rotate_disable_enable_and_cross_user_management(client):
+    alice = auth_header(register(client))
+    created = create_device(client, alice).json()
+    device_id = created["id"]
+    old_key = created["api_key"]
+
+    bob = auth_header(register(client, "bob", "bob@example.com"))
+    for suffix in ("rotate-key", "disable", "enable"):
+        assert client.post(f"/devices/{device_id}/{suffix}", headers=bob).status_code == 403
+    assert client.patch(
+        f"/devices/{device_id}", headers=bob, json={"location": "Elsewhere"}
+    ).status_code == 403
+
+    rotated = client.post(f"/devices/{device_id}/rotate-key", headers=alice)
+    assert rotated.status_code == 200
+    new_key = rotated.json()["api_key"]
+    assert new_key.startswith("sda_")
+    assert new_key != old_key
+
+    payload = {"temperature": 72, "humidity": 50, "light": 400, "noise": 30}
+    assert client.post(
+        "/api/device/readings",
+        headers={"X-Device-API-Key": old_key},
+        json=payload,
+    ).status_code == 401
+    assert client.post(
+        "/api/device/readings",
+        headers={"X-Device-API-Key": new_key},
+        json=payload,
+    ).status_code == 201
+
+    disabled = client.post(f"/devices/{device_id}/disable", headers=alice)
+    assert disabled.status_code == 200
+    assert disabled.json()["is_enabled"] is False
+    assert client.post(
+        "/api/device/readings",
+        headers={"X-Device-API-Key": new_key},
+        json=payload,
+    ).status_code == 403
+
+    enabled = client.post(f"/devices/{device_id}/enable", headers=alice)
+    assert enabled.status_code == 200
+    assert enabled.json()["is_enabled"] is True
+    assert client.post(
+        "/api/device/readings",
+        headers={"X-Device-API-Key": new_key},
+        json=payload,
+    ).status_code == 201
+
+
+def test_sensor_payload_validation(client):
+    headers = auth_header(register(client))
+    key = create_device(client, headers).json()["api_key"]
+    invalid_payloads = [
+        {"temperature": 500, "humidity": 50, "light": 400, "noise": 30},
+        {"temperature": 72, "humidity": -1, "light": 400, "noise": 30},
+        {"temperature": 72, "humidity": 50, "light": -1, "noise": 30},
+        {"temperature": 72, "humidity": 50, "light": 400, "noise": 500},
+        {"temperature": "NaN", "humidity": 50, "light": 400, "noise": 30},
+    ]
+    for payload in invalid_payloads:
+        response = client.post(
+            "/api/device/readings",
+            headers={"X-Device-API-Key": key},
+            json=payload,
+        )
+        assert response.status_code == 422
