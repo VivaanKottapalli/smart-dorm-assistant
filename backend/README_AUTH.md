@@ -13,6 +13,19 @@
 - ESP32 sends readings to `POST /api/device/readings` with
   `X-Device-API-Key: <device key>`.
 - Reading endpoints only return devices owned by the signed-in user.
+- `POST /devices/{id}/ws-ticket` returns a short-lived, device-scoped ticket
+  for `WS /ws/devices/{id}`. The browser obtains it with the normal bearer
+  token; the ticket travels in the WebSocket subprotocol handshake, and
+  long-lived user tokens and device keys are never WebSocket credentials.
+
+## Real-time delivery
+
+Readings broadcast only after the database transaction commits. The server
+sends `sensor_reading`, `device_status`, `connection_status`, and `heartbeat`
+messages. Clients reply to heartbeats with a small `pong` message. The
+connection manager is intentionally in-memory for Phase 4, so live broadcasts
+support one backend process; HTTP polling remains the recovery and
+reconciliation path.
 
 ## Example ESP32/fake sensor header
 ```python

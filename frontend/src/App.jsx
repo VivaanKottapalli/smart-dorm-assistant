@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { AnimatePresence, motion } from 'framer-motion'
 import './App.css'
 import {
@@ -13,6 +13,10 @@ import { Redirect } from './navigation'
 import { useRouter } from './navigation-context'
 import { usePointerGlow } from './hooks/usePointerGlow'
 import { useReducedMotion } from './hooks/useReducedMotion'
+import {
+  pollingIntervalForConnection,
+  useDeviceWebSocket
+} from './hooks/useDeviceWebSocket'
 import {
   AddDeviceModal,
   DeleteDeviceModal,
@@ -63,11 +67,14 @@ function App() {
   const [error, setError] = useState('')
   const [lastSuccessfulFetch, setLastSuccessfulFetch] = useState(null)
   const [statusNow, setStatusNow] = useState(() => Date.now())
+  const [backendStatus, setBackendStatus] = useState('unknown')
   const [addDeviceOpen, setAddDeviceOpen] = useState(false)
   const [createdDeviceCredentials, setCreatedDeviceCredentials] = useState(null)
   const [editingDevice, setEditingDevice] = useState(null)
   const [deletingDevice, setDeletingDevice] = useState(null)
   const [deviceAction, setDeviceAction] = useState(null)
+  const statsRef = useRef(null)
+  const seenReadingIdsRef = useRef(new Set())
 
   const selectedDevice = devices.find(
     device => String(device.id) === String(selectedDeviceId)
@@ -107,6 +114,7 @@ function App() {
         device.id === deviceData.id ? deviceData : device
       ))
       setStats(statsData)
+      statsRef.current = statsData
       setLatest(latestData)
       setAverage({
         average_temperature: statsData.temperature.avg,
@@ -115,12 +123,35 @@ function App() {
         average_noise: statsData.noise.avg
       })
       setHighest({ highest_temperature: statsData.temperature.max })
-      setHistory(Array.isArray(historyData) ? historyData : [])
+      const nextHistory = Array.isArray(historyData) ? historyData : []
+      seenReadingIdsRef.current = new Set(
+        nextHistory.map(reading => String(reading.id))
+      )
+      setHistory(nextHistory)
 
       setLastSuccessfulFetch(new Date())
+      setBackendStatus('connected')
       setError('')
     } catch (fetchError) {
       if (fetchError.code === 'aborted') return
+      if (['not_found', 'device_not_found'].includes(fetchError.code)) {
+        setDevices(current => current.filter(
+          device => String(device.id) !== String(selectedDeviceId)
+        ))
+        setSelectedDeviceId('')
+        setLatest(null)
+        setStats(null)
+        setAverage(null)
+        setHighest(null)
+        setHistory([])
+        statsRef.current = null
+        seenReadingIdsRef.current = new Set()
+      }
+      setBackendStatus(
+        ['network', 'timeout', 'server_error', 'not_ready'].includes(fetchError.code)
+          ? 'unavailable'
+          : 'connected'
+      )
       setError(getApiErrorMessage(fetchError))
     } finally {
       setLoading(false)
@@ -142,6 +173,7 @@ function App() {
     setEditingDevice(null)
     setDeletingDevice(null)
     setDeviceAction(null)
+    setBackendStatus('unknown')
     navigate('/login', { replace: true })
   }, [navigate])
 
@@ -152,7 +184,92 @@ function App() {
     setHighest(null)
     setHistory([])
     setLastSuccessfulFetch(null)
+    statsRef.current = null
+    seenReadingIdsRef.current = new Set()
   }, [])
+
+  const selectDevice = useCallback(deviceId => {
+    setSelectedDeviceId(String(deviceId || ''))
+    clearDeviceData()
+    setLoading(Boolean(deviceId))
+    setError('')
+  }, [clearDeviceData])
+
+  const applyLiveReading = useCallback((reading, messageDeviceId) => {
+    if (String(messageDeviceId) !== String(selectedDeviceId)) return
+    const readingId = String(reading.id)
+    if (seenReadingIdsRef.current.has(readingId)) return
+    seenReadingIdsRef.current.add(readingId)
+    setLatest(reading)
+    setHistory(current => mergeHistoryReading(current, reading))
+
+    const nextStats = addReadingToStats(statsRef.current, reading)
+    statsRef.current = nextStats
+    setStats(nextStats)
+    setAverage({
+      average_temperature: nextStats.temperature.avg,
+      average_humidity: nextStats.humidity.avg,
+      average_light: nextStats.light.avg,
+      average_noise: nextStats.noise.avg
+    })
+    setHighest({ highest_temperature: nextStats.temperature.max })
+    setDevices(current => current.map(device =>
+      String(device.id) === String(messageDeviceId)
+        ? {
+            ...device,
+            last_seen: reading.timestamp,
+            status: 'online',
+            wifi_rssi: reading.wifi_rssi,
+            uptime_seconds: reading.uptime_seconds,
+            firmware_version: reading.firmware_version ?? device.firmware_version
+          }
+        : device
+    ))
+    setLastSuccessfulFetch(new Date())
+    setBackendStatus('connected')
+    setError('')
+    setLoading(false)
+  }, [selectedDeviceId])
+
+  const applyLiveDeviceStatus = useCallback((message, messageDeviceId) => {
+    if (String(messageDeviceId) !== String(selectedDeviceId)) return
+    if (message.status === 'deleted') {
+      setDevices(current => current.filter(
+        device => String(device.id) !== String(messageDeviceId)
+      ))
+      setSelectedDeviceId('')
+      clearDeviceData()
+      return
+    }
+    setDevices(current => current.map(device =>
+      String(device.id) === String(messageDeviceId)
+        ? {
+            ...device,
+            last_seen: message.last_seen ?? device.last_seen,
+            is_enabled: message.status === 'disabled' ? false : device.is_enabled,
+            status: message.status
+          }
+        : device
+    ))
+  }, [clearDeviceData, selectedDeviceId])
+
+  const websocketEnabled = Boolean(
+    authenticated &&
+    dashboardVisible &&
+    selectedDeviceId &&
+    selectedDevice?.is_enabled !== false
+  )
+  const {
+    connectionStatus,
+    reconnectAttempt
+  } = useDeviceWebSocket({
+    deviceId: selectedDeviceId,
+    enabled: websocketEnabled,
+    onReading: applyLiveReading,
+    onDeviceStatus: applyLiveDeviceStatus,
+    onUnauthorized: logout
+  })
+  const pollingInterval = pollingIntervalForConnection(connectionStatus)
 
   const handleCreateDevice = useCallback(async deviceData => {
     const created = await apiRequest('/devices', {
@@ -261,11 +378,21 @@ function App() {
           setAverage(null)
           setHighest(null)
           setHistory([])
+          statsRef.current = null
+          seenReadingIdsRef.current = new Set()
         }
+        setBackendStatus('connected')
         setError('')
       })
       .catch(fetchError => {
-        if (fetchError.code !== 'aborted') setError(getApiErrorMessage(fetchError))
+        if (fetchError.code !== 'aborted') {
+          setBackendStatus(
+            ['network', 'timeout', 'server_error', 'not_ready'].includes(fetchError.code)
+              ? 'unavailable'
+              : 'connected'
+          )
+          setError(getApiErrorMessage(fetchError))
+        }
       })
       .finally(() => setLoading(false))
     return () => {
@@ -278,13 +405,22 @@ function App() {
     if (!authenticated || !dashboardVisible || !selectedDeviceId) return undefined
     const controller = new AbortController()
     const initialFetch = setTimeout(() => fetchData(controller.signal), 0)
-    const interval = setInterval(() => fetchData(controller.signal), 5000)
+    const interval = setInterval(
+      () => fetchData(controller.signal),
+      pollingInterval
+    )
     return () => {
       controller.abort()
       clearTimeout(initialFetch)
       clearInterval(interval)
     }
-  }, [selectedDeviceId, authenticated, dashboardVisible, fetchData])
+  }, [
+    selectedDeviceId,
+    authenticated,
+    dashboardVisible,
+    fetchData,
+    pollingInterval
+  ])
 
   function handleLogin(authData) {
     localStorage.setItem(TOKEN_KEY, authData.access_token)
@@ -340,8 +476,11 @@ function App() {
           <Topbar
             devices={devices}
             selectedDeviceId={selectedDeviceId}
-            setSelectedDeviceId={setSelectedDeviceId}
+            setSelectedDeviceId={selectDevice}
             deviceStatus={deviceStatus}
+            connectionStatus={connectionStatus}
+            reconnectAttempt={reconnectAttempt}
+            backendStatus={backendStatus}
             onAddDevice={() => setAddDeviceOpen(true)}
           />
 
@@ -359,6 +498,8 @@ function App() {
                 selectedDevice={selectedDevice}
                 deviceOnline={deviceOnline}
                 deviceStatus={deviceStatus}
+                connectionStatus={connectionStatus}
+                backendStatus={backendStatus}
                 loading={loading}
                 error={error}
                 latest={latest}
@@ -372,6 +513,7 @@ function App() {
                 refresh={fetchData}
                 currentUser={currentUser}
                 onAddDevice={() => setAddDeviceOpen(true)}
+                pollingInterval={pollingInterval}
               />
             )}
 
@@ -386,7 +528,7 @@ function App() {
               <DevicesPage
                 devices={devices}
                 selectedDeviceId={selectedDeviceId}
-                setSelectedDeviceId={setSelectedDeviceId}
+                setSelectedDeviceId={selectDevice}
                 statusNow={statusNow}
                 onAddDevice={() => setAddDeviceOpen(true)}
                 onEditDevice={setEditingDevice}
@@ -730,9 +872,19 @@ function Topbar({
   selectedDeviceId,
   setSelectedDeviceId,
   deviceStatus,
+  connectionStatus,
+  reconnectAttempt,
+  backendStatus,
   onAddDevice
 }) {
   const hasSelectedDevice = Boolean(selectedDeviceId)
+  const transport = getTransportStatus({
+    hasSelectedDevice,
+    deviceStatus,
+    connectionStatus,
+    reconnectAttempt,
+    backendStatus
+  })
 
   return (
     <header className="topbar">
@@ -742,6 +894,10 @@ function Topbar({
       </div>
 
       <div className="topbar-actions">
+        <div className={`transport-status ${transport.state}`} title={transport.detail}>
+          <span />
+          {transport.label}
+        </div>
         <div className={`status ${deviceStatus.state}`}>
           <span />
           {hasSelectedDevice ? `Device ${deviceStatus.label.toLowerCase()}` : 'No device selected'}
@@ -771,6 +927,8 @@ function DashboardPage({
   selectedDevice,
   deviceOnline,
   deviceStatus,
+  connectionStatus,
+  backendStatus,
   loading,
   error,
   latest,
@@ -783,7 +941,8 @@ function DashboardPage({
   history,
   refresh,
   currentUser,
-  onAddDevice
+  onAddDevice,
+  pollingInterval
 }) {
   if (!selectedDevice) {
     return (
@@ -825,7 +984,9 @@ function DashboardPage({
         </div>
       )}
       {!loading && !error && !latest && (
-        <div className="error-banner">No sensor readings yet.</div>
+        <div className="error-banner">
+          No readings yet — configure your ESP32 using the device key.
+        </div>
       )}
       {selectedDevice.is_enabled === false && (
         <div className="error-banner">
@@ -929,7 +1090,18 @@ function DashboardPage({
           label="Highest temperature"
           value={formatValue(highest?.highest_temperature, '°F')}
         />
-        <DetailCard label="Refresh interval" value="5 seconds" />
+        <DetailCard
+          label="Refresh interval"
+          value={
+            connectionStatus === 'live'
+              ? `${Math.round(pollingInterval / 1000)}s reconciliation`
+              : `${Math.round(pollingInterval / 1000)}s polling fallback`
+          }
+        />
+        <DetailCard
+          label="Backend"
+          value={backendStatus === 'unavailable' ? 'Unavailable' : 'Connected'}
+        />
         <DetailCard label="History window" value="24 hours" />
       </section>
     </PageContainer>
@@ -1451,6 +1623,114 @@ function getDeviceStatus(device, now = Date.now()) {
   return now - lastSeen < 30000
     ? { state: 'online', label: 'Online' }
     : { state: 'offline', label: 'Offline' }
+}
+
+function getTransportStatus({
+  hasSelectedDevice,
+  deviceStatus,
+  connectionStatus,
+  reconnectAttempt,
+  backendStatus
+}) {
+  if (!hasSelectedDevice) {
+    return {
+      state: 'idle',
+      label: 'No device selected',
+      detail: 'Select a monitor to start live updates.'
+    }
+  }
+  if (deviceStatus.state === 'disabled') {
+    return {
+      state: 'disabled',
+      label: 'Device disabled',
+      detail: 'Live transport is paused while this device is disabled.'
+    }
+  }
+  if (connectionStatus === 'live') {
+    return {
+      state: 'live',
+      label: 'Live',
+      detail: 'Dashboard updates arrive immediately over WebSocket.'
+    }
+  }
+  if (backendStatus === 'unavailable') {
+    return {
+      state: 'unavailable',
+      label: 'Backend unavailable',
+      detail: 'Historical data remains visible while the app reconnects.'
+    }
+  }
+  if (connectionStatus === 'connecting') {
+    return {
+      state: 'connecting',
+      label: 'Connecting…',
+      detail: 'Opening the live dashboard connection.'
+    }
+  }
+  if (connectionStatus === 'reconnecting') {
+    return {
+      state: 'reconnecting',
+      label: `Reconnecting…${reconnectAttempt ? ` ${reconnectAttempt}` : ''}`,
+      detail: 'Polling fallback is active until live updates recover.'
+    }
+  }
+  if (connectionStatus === 'unauthorized') {
+    return {
+      state: 'unauthorized',
+      label: 'Live access unavailable',
+      detail: 'This session cannot subscribe to the selected device.'
+    }
+  }
+  return {
+    state: 'fallback',
+    label: 'Polling fallback',
+    detail: 'The dashboard is refreshing over HTTP.'
+  }
+}
+
+function mergeHistoryReading(history, reading, limit = 500) {
+  const rows = Array.isArray(history) ? history : []
+  if (rows.some(row => String(row.id) === String(reading.id))) return rows
+  return [...rows, reading]
+    .sort((left, right) => {
+      const timeDifference =
+        new Date(left.timestamp).getTime() - new Date(right.timestamp).getTime()
+      return timeDifference || Number(left.id) - Number(right.id)
+    })
+    .slice(-limit)
+}
+
+function addReadingToStats(current, reading) {
+  const previousCount = Number(current?.count || 0)
+  const count = previousCount + 1
+
+  const metric = (name, value) => {
+    const number = Number(value)
+    const previous = current?.[name]
+    if (!Number.isFinite(number)) {
+      return previous || { avg: null, min: null, max: null }
+    }
+    const previousAverage = Number(previous?.avg)
+    return {
+      avg: previousCount && Number.isFinite(previousAverage)
+        ? ((previousAverage * previousCount) + number) / count
+        : number,
+      min: Number.isFinite(Number(previous?.min))
+        ? Math.min(Number(previous.min), number)
+        : number,
+      max: Number.isFinite(Number(previous?.max))
+        ? Math.max(Number(previous.max), number)
+        : number
+    }
+  }
+
+  return {
+    count,
+    temperature: metric('temperature', reading.temperature),
+    humidity: metric('humidity', reading.humidity),
+    light: metric('light', reading.light),
+    noise: metric('noise', reading.noise)
+  }
 }
 
 function formatDeviceDate(value) {

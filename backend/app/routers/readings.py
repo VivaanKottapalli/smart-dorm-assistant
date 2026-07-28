@@ -1,4 +1,5 @@
 from datetime import datetime
+import logging
 from typing import Literal
 
 from fastapi import APIRouter, Depends, Header, Query, status
@@ -22,10 +23,16 @@ from app.services.readings import (
     list_readings,
     reading_summary,
 )
+from app.services.websockets import (
+    connection_manager,
+    online_status_message,
+    sensor_reading_message,
+)
 from app.utils.datetime import utc_now
 
 
 router = APIRouter(tags=["Readings"])
+logger = logging.getLogger("smart_dorm.ingestion")
 
 
 @router.post("/ingest", response_model=IngestAccepted, status_code=status.HTTP_201_CREATED)
@@ -37,7 +44,7 @@ router = APIRouter(tags=["Readings"])
     status_code=status.HTTP_201_CREATED,
     include_in_schema=False,
 )
-def ingest(
+async def ingest(
     data: SensorData,
     x_device_api_key: str | None = Header(default=None, alias="X-Device-API-Key"),
     x_device_key: str | None = Header(default=None, alias="X-Device-Key"),
@@ -45,6 +52,21 @@ def ingest(
 ):
     device = authenticate_device(db, x_device_api_key or x_device_key)
     reading = ingest_reading(db, device, data)
+    try:
+        await connection_manager.broadcast_reading(
+            device.id,
+            sensor_reading_message(reading, device),
+        )
+        await connection_manager.broadcast_device_status(
+            device.id,
+            online_status_message(device),
+        )
+    except Exception:
+        logger.exception(
+            "reading_broadcast_failed device_id=%s reading_id=%s",
+            device.id,
+            reading.id,
+        )
     return {
         "status": "accepted",
         "reading_id": reading.id,

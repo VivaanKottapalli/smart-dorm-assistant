@@ -5,6 +5,7 @@ from app.schemas.device import (
     DeviceKeyRotated,
     DevicePublic,
     DeviceUpdate,
+    WebSocketTicket,
 )
 from app.schemas.reading import (
     IngestAccepted,
@@ -26,6 +27,7 @@ __all__ = [
     "DevicePublic",
     "DeviceCreated",
     "DeviceKeyRotated",
+    "WebSocketTicket",
     "SensorData",
     "SensorReadingPublic",
     "IngestAccepted",

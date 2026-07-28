@@ -1,6 +1,7 @@
 from datetime import timedelta
 import hashlib
 import secrets
+from typing import TypedDict
 
 import bcrypt
 import jwt
@@ -36,6 +37,53 @@ def decode_access_token(token: str) -> int | None:
             algorithms=[settings.jwt_algorithm],
         )
         return int(payload["sub"])
+    except (jwt.InvalidTokenError, KeyError, TypeError, ValueError):
+        return None
+
+
+class WebSocketTicketClaims(TypedDict):
+    user_id: int
+    device_id: int
+
+
+def create_websocket_ticket(
+    user_id: int,
+    device_id: int,
+    *,
+    expires_in_seconds: int | None = None,
+) -> str:
+    now = utc_now()
+    lifetime = (
+        settings.websocket_ticket_seconds
+        if expires_in_seconds is None
+        else expires_in_seconds
+    )
+    payload = {
+        "sub": str(user_id),
+        "device_id": device_id,
+        "scope": "device:subscribe",
+        "aud": "smart-dorm-websocket",
+        "iat": now,
+        "exp": now + timedelta(seconds=lifetime),
+        "jti": secrets.token_urlsafe(16),
+    }
+    return jwt.encode(payload, settings.jwt_secret_key, algorithm=settings.jwt_algorithm)
+
+
+def decode_websocket_ticket(token: str) -> WebSocketTicketClaims | None:
+    try:
+        payload = jwt.decode(
+            token,
+            settings.jwt_secret_key,
+            algorithms=[settings.jwt_algorithm],
+            audience="smart-dorm-websocket",
+        )
+        if payload.get("scope") != "device:subscribe":
+            return None
+        return {
+            "user_id": int(payload["sub"]),
+            "device_id": int(payload["device_id"]),
+        }
     except (jwt.InvalidTokenError, KeyError, TypeError, ValueError):
         return None
 

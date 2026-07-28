@@ -2,6 +2,9 @@
 
 React/Vite dashboard, FastAPI API, PostgreSQL storage, and ESP32 sensor ingestion.
 
+The authenticated dashboard uses a device-scoped WebSocket for immediate
+updates and keeps HTTP polling as a fallback and periodic reconciliation path.
+
 ## Local setup (PowerShell)
 
 Start a local PostgreSQL service and create an empty `smart_dorm` database.
@@ -93,6 +96,7 @@ pytest -q
 python -m alembic current
 
 cd ..\frontend
+npm test
 npm run lint
 npm run build
 ```
@@ -170,9 +174,27 @@ device ID and rerun the upgrade.
   averages, minimums, maximums, and count.
 - The existing `/history` and `/stats` routes remain compatible with the
   dashboard.
+- `POST /devices/{id}/ws-ticket` issues a short-lived ticket after normal JWT
+  authentication and ownership checks.
+- `WS /ws/devices/{id}` streams committed readings only to authorized
+  subscribers for that device.
 
 `from` and `to` accept ISO-8601 timestamps. Every route verifies ownership
 before querying and no history route returns an unlimited result set.
+
+## Real-time transport
+
+The browser never places its long-lived access token, device API key, or
+short-lived ticket in the WebSocket URL. It first requests a 30-second,
+device-scoped ticket over the authenticated HTTP API, then sends that ticket in
+the WebSocket subprotocol handshake. Reconnects use
+exponential backoff with jitter, from roughly one second up to 30 seconds.
+While live, the dashboard performs a 90-second reconciliation poll; while
+disconnected, it polls every 7.5 seconds. Reading IDs prevent duplicates across
+both paths.
+
+The Phase 4 connection manager is process-local. Run one backend worker for live
+broadcasting; a future multi-instance deployment will need shared pub/sub.
 
 ## Error responses
 

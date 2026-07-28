@@ -28,6 +28,9 @@ class Settings:
     cors_origins: tuple[str, ...]
     environment: str
     device_online_threshold_seconds: int
+    websocket_ticket_seconds: int
+    websocket_heartbeat_seconds: int
+    websocket_stale_seconds: int
     log_level: str
 
 
@@ -48,6 +51,11 @@ def get_settings() -> Settings:
         device_online_threshold_seconds=int(
             os.getenv("DEVICE_ONLINE_THRESHOLD_SECONDS", "30")
         ),
+        websocket_ticket_seconds=int(os.getenv("WEBSOCKET_TICKET_SECONDS", "30")),
+        websocket_heartbeat_seconds=int(
+            os.getenv("WEBSOCKET_HEARTBEAT_SECONDS", "25")
+        ),
+        websocket_stale_seconds=int(os.getenv("WEBSOCKET_STALE_SECONDS", "60")),
         log_level=os.getenv("LOG_LEVEL", "INFO").upper(),
     )
     if environment == "production":
@@ -59,6 +67,14 @@ def get_settings() -> Settings:
         raise RuntimeError("ACCESS_TOKEN_MINUTES must be greater than zero.")
     if settings.device_online_threshold_seconds <= 0:
         raise RuntimeError("DEVICE_ONLINE_THRESHOLD_SECONDS must be greater than zero.")
+    if settings.websocket_ticket_seconds <= 0:
+        raise RuntimeError("WEBSOCKET_TICKET_SECONDS must be greater than zero.")
+    if settings.websocket_heartbeat_seconds <= 0:
+        raise RuntimeError("WEBSOCKET_HEARTBEAT_SECONDS must be greater than zero.")
+    if settings.websocket_stale_seconds <= settings.websocket_heartbeat_seconds:
+        raise RuntimeError(
+            "WEBSOCKET_STALE_SECONDS must be greater than WEBSOCKET_HEARTBEAT_SECONDS."
+        )
     return settings
 
 

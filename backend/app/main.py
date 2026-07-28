@@ -1,4 +1,6 @@
+from contextlib import asynccontextmanager
 import logging
+import re
 import time
 from uuid import uuid4
 
@@ -10,17 +12,46 @@ from sqlalchemy.exc import SQLAlchemyError
 from app.config import settings
 from app.database import engine
 from app.exceptions import AppError, install_exception_handlers
-from app.routers import auth, devices, readings
+from app.routers import auth, devices, readings, websockets
+from app.services.websockets import connection_manager
 
 
 logging.basicConfig(
     level=getattr(logging, settings.log_level, logging.INFO),
     format="%(asctime)s %(levelname)s %(name)s %(message)s",
 )
+
+
+class CredentialRedactionFilter(logging.Filter):
+    def filter(self, record: logging.LogRecord) -> bool:
+        rendered = record.getMessage()
+        redacted = re.sub(
+            r"([?&]ticket=)[^&\s\"]+",
+            r"\1[redacted]",
+            rendered,
+            flags=re.IGNORECASE,
+        )
+        if redacted != rendered:
+            record.msg = redacted
+            record.args = ()
+        return True
+
+
 request_logger = logging.getLogger("smart_dorm.requests")
 logging.getLogger("uvicorn.access").setLevel(logging.WARNING)
+logging.getLogger("uvicorn.access").addFilter(CredentialRedactionFilter())
+logging.getLogger("uvicorn.error").addFilter(CredentialRedactionFilter())
 
-app = FastAPI(title="Smart Dorm Assistant API")
+@asynccontextmanager
+async def lifespan(_: FastAPI):
+    await connection_manager.start()
+    try:
+        yield
+    finally:
+        await connection_manager.shutdown()
+
+
+app = FastAPI(title="Smart Dorm Assistant API", lifespan=lifespan)
 app.add_middleware(
     CORSMiddleware,
     allow_origins=list(settings.cors_origins),
@@ -58,6 +89,7 @@ async def request_context(request: Request, call_next):
 app.include_router(auth.router)
 app.include_router(devices.router)
 app.include_router(readings.router)
+app.include_router(websockets.router)
 
 
 @app.get("/health")

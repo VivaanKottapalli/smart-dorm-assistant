@@ -62,3 +62,8 @@ class DeviceKeyRotated(BaseModel):
     name: str
     api_key: str
     api_key_prefix: str
+
+
+class WebSocketTicket(BaseModel):
+    ticket: str
+    expires_in_seconds: int

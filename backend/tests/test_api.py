@@ -1,8 +1,15 @@
+import asyncio
 from datetime import datetime, timedelta, timezone
+from unittest.mock import AsyncMock
+
+import pytest
+from fastapi import WebSocketDisconnect
+from sqlalchemy.exc import SQLAlchemyError
 
 from app.database import SessionLocal
 from app.models import Device, SensorReading
-from app.security import hash_device_api_key
+from app.security import create_websocket_ticket, hash_device_api_key
+from app.services.websockets import DeviceConnectionManager, connection_manager
 
 
 def register(client, username="alice", email="alice@example.com"):
@@ -35,6 +42,14 @@ def ingest(client, api_key, **overrides):
         headers={"X-Device-API-Key": api_key},
         json=payload,
     )
+
+
+def websocket_ticket(client, headers, device_id):
+    response = client.post(f"/devices/{device_id}/ws-ticket", headers=headers)
+    assert response.status_code == 200
+    assert response.headers["cache-control"] == "no-store"
+    assert response.json()["expires_in_seconds"] <= 30
+    return response.json()["ticket"]
 
 
 def test_health(client):
@@ -357,3 +372,196 @@ def test_ingested_reading_is_owned_by_authenticated_device(client):
     assert client.get(
         f"/devices/{bob_device['id']}/readings", headers=bob
     ).json() == []
+
+
+def test_authorized_websocket_receives_committed_reading_in_multiple_tabs(client):
+    registration = register(client)
+    headers = auth_header(registration)
+    created = create_device(client, headers).json()
+    device_id = created["id"]
+    first_ticket = websocket_ticket(client, headers, device_id)
+    second_ticket = websocket_ticket(client, headers, device_id)
+
+    with client.websocket_connect(
+        f"/ws/devices/{device_id}",
+        subprotocols=["smart-dorm-ticket", first_ticket],
+    ) as first_socket:
+        with client.websocket_connect(
+            f"/ws/devices/{device_id}",
+            subprotocols=["smart-dorm-ticket", second_ticket],
+        ) as second_socket:
+            assert first_socket.receive_json() == {
+                "type": "connection_status",
+                "status": "connected",
+            }
+            assert second_socket.receive_json() == {
+                "type": "connection_status",
+                "status": "connected",
+            }
+
+            accepted = ingest(
+                client,
+                created["api_key"],
+                temperature=73.5,
+                wifi_rssi=-51,
+                uptime_seconds=900,
+                firmware_version="1.4.0",
+            )
+            assert accepted.status_code == 201
+
+            for socket in (first_socket, second_socket):
+                message = socket.receive_json()
+                assert message["type"] == "sensor_reading"
+                assert message["device_id"] == device_id
+                assert message["reading"]["id"] == accepted.json()["reading_id"]
+                assert message["reading"]["temperature"] == 73.5
+                assert message["reading"]["firmware_version"] == "1.4.0"
+                assert "api_key" not in str(message).lower()
+                assert "password" not in str(message).lower()
+                assert socket.receive_json()["type"] == "device_status"
+
+    with SessionLocal() as db:
+        stored = db.get(SensorReading, accepted.json()["reading_id"])
+        assert stored is not None
+        assert stored.device_id == device_id
+
+
+def test_websocket_rejects_missing_expired_cross_user_and_device_credentials(client):
+    alice_registration = register(client)
+    alice = auth_header(alice_registration)
+    alice_device = create_device(client, alice).json()
+    bob_registration = register(client, "bob", "bob@example.com")
+    bob = auth_header(bob_registration)
+    bob_id = bob_registration.json()["user"]["id"]
+    device_id = alice_device["id"]
+    assert client.post(
+        f"/devices/{device_id}/ws-ticket", headers=bob
+    ).status_code == 403
+
+    rejected_protocols = [
+        ([], 4401),
+        (
+            [
+                "smart-dorm-ticket",
+                create_websocket_ticket(
+                    alice_registration.json()["user"]["id"],
+                    device_id,
+                    expires_in_seconds=-1,
+                ),
+            ],
+            4401,
+        ),
+        (["smart-dorm-ticket", create_websocket_ticket(bob_id, device_id)], 4403),
+        (["smart-dorm-ticket", alice_device["api_key"]], 4401),
+    ]
+    for protocols, expected_code in rejected_protocols:
+        with pytest.raises(WebSocketDisconnect) as rejected:
+            with client.websocket_connect(
+                f"/ws/devices/{device_id}",
+                subprotocols=protocols,
+            ) as socket:
+                socket.receive_json()
+        assert rejected.value.code == expected_code
+
+
+def test_websocket_rejects_deleted_and_disabled_devices(client):
+    registration = register(client)
+    headers = auth_header(registration)
+    disabled = create_device(client, headers, "Disabled Monitor").json()
+    disabled_ticket = websocket_ticket(client, headers, disabled["id"])
+    assert client.post(
+        f"/devices/{disabled['id']}/disable", headers=headers
+    ).status_code == 200
+    with pytest.raises(WebSocketDisconnect) as rejected_disabled:
+        with client.websocket_connect(
+            f"/ws/devices/{disabled['id']}",
+            subprotocols=["smart-dorm-ticket", disabled_ticket],
+        ) as socket:
+            socket.receive_json()
+    assert rejected_disabled.value.code == 4403
+    assert client.post(
+        f"/devices/{disabled['id']}/ws-ticket", headers=headers
+    ).status_code == 403
+
+    deleted = create_device(client, headers, "Deleted Monitor").json()
+    deleted_ticket = websocket_ticket(client, headers, deleted["id"])
+    assert client.delete(f"/devices/{deleted['id']}", headers=headers).status_code == 204
+    with pytest.raises(WebSocketDisconnect) as rejected_deleted:
+        with client.websocket_connect(
+            f"/ws/devices/{deleted['id']}",
+            subprotocols=["smart-dorm-ticket", deleted_ticket],
+        ) as socket:
+            socket.receive_json()
+    assert rejected_deleted.value.code == 4404
+
+
+def test_invalid_key_and_failed_insert_never_broadcast(client, monkeypatch):
+    headers = auth_header(register(client))
+    created = create_device(client, headers).json()
+    broadcast = AsyncMock()
+    monkeypatch.setattr(connection_manager, "broadcast_reading", broadcast)
+
+    assert ingest(client, "not-a-real-key").status_code == 401
+    broadcast.assert_not_awaited()
+
+    def fail_insert(*_args, **_kwargs):
+        raise SQLAlchemyError("forced insertion failure")
+
+    monkeypatch.setattr("app.routers.readings.ingest_reading", fail_insert)
+    with pytest.raises(SQLAlchemyError):
+        ingest(client, created["api_key"])
+    broadcast.assert_not_awaited()
+    with SessionLocal() as db:
+        assert db.query(SensorReading).count() == 0
+
+
+class FakeWebSocket:
+    def __init__(self, fail_sends=False):
+        self.accepted = False
+        self.messages = []
+        self.closed = None
+        self.fail_sends = fail_sends
+
+    async def accept(self, subprotocol=None):
+        self.accepted = True
+        self.subprotocol = subprotocol
+
+    async def send_json(self, payload):
+        if self.fail_sends:
+            raise RuntimeError("send failed")
+        self.messages.append(payload)
+
+    async def close(self, code=1000, reason=""):
+        self.closed = (code, reason)
+
+
+def test_connection_manager_isolates_devices_cleans_failures_and_stale_clients():
+    async def scenario():
+        manager = DeviceConnectionManager()
+        device_one_first = FakeWebSocket()
+        device_one_second = FakeWebSocket()
+        device_two = FakeWebSocket()
+        failed = FakeWebSocket()
+
+        await manager.connect(1, 10, device_one_first)
+        await manager.connect(1, 10, device_one_second)
+        await manager.connect(1, 20, device_two)
+        await manager.connect(1, 10, failed)
+        failed.fail_sends = True
+        assert await manager.connection_count(10) == 3
+        assert await manager.connection_count(20) == 1
+
+        payload = {"type": "sensor_reading", "device_id": 10, "reading": {"id": 1}}
+        await manager.broadcast_reading(10, payload)
+        assert device_one_first.messages[-1] == payload
+        assert device_one_second.messages[-1] == payload
+        assert all(message != payload for message in device_two.messages)
+        assert await manager.connection_count(10) == 2
+
+        await manager.heartbeat_once(now=float("inf"))
+        assert await manager.connection_count(10) == 0
+        assert await manager.connection_count(20) == 0
+        assert device_one_first.closed[0] == 1001
+        assert device_two.closed[0] == 1001
+
+    asyncio.run(scenario())
