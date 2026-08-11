@@ -1,14 +1,13 @@
 import asyncio
-from dataclasses import dataclass
-from datetime import datetime, timezone
 import logging
 import time
+from dataclasses import dataclass
+from datetime import datetime, timezone
 
 from fastapi import WebSocket
 
 from app.config import settings
 from app.utils.datetime import utc_now
-
 
 logger = logging.getLogger("smart_dorm.websockets")
 

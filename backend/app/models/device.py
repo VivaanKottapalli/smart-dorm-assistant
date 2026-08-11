@@ -1,4 +1,12 @@
-from sqlalchemy import BigInteger, Boolean, Column, DateTime, ForeignKey, Integer, String
+from sqlalchemy import (
+    BigInteger,
+    Boolean,
+    Column,
+    DateTime,
+    ForeignKey,
+    Integer,
+    String,
+)
 from sqlalchemy.orm import relationship
 
 from app.config import settings
@@ -16,6 +24,8 @@ class Device(Base):
     firmware_version = Column(String(100), nullable=True)
     api_key_hash = Column(String(64), unique=True, nullable=False, index=True)
     api_key_prefix = Column(String(16), nullable=True)
+    description = Column(String(500), nullable=False, default="")
+    hardware_id = Column(String(96), nullable=True, unique=True, index=True)
     is_enabled = Column(Boolean, nullable=False, default=True)
     owner_id = Column(
         Integer,
@@ -67,6 +77,33 @@ class Device(Base):
         cascade="all, delete-orphan",
         passive_deletes=True,
     )
+    onboarding_session = relationship(
+        "DeviceOnboardingSession",
+        back_populates="device",
+        cascade="all, delete-orphan",
+        passive_deletes=True,
+        uselist=False,
+    )
+    memberships = relationship(
+        "DeviceMembership",
+        back_populates="device",
+        cascade="all, delete-orphan",
+        passive_deletes=True,
+    )
+    invitations = relationship(
+        "DeviceInvitation",
+        back_populates="device",
+        cascade="all, delete-orphan",
+        passive_deletes=True,
+    )
+
+    @property
+    def online_threshold_seconds(self) -> int:
+        """Reporting-aware grace period shared by API status and alerting."""
+        return max(
+            settings.device_online_threshold_seconds,
+            self.expected_reporting_interval_seconds * 3,
+        )
 
     @property
     def status(self) -> str:
@@ -82,6 +119,6 @@ class Device(Base):
         age_seconds = (utc_now() - last_seen).total_seconds()
         return (
             "online"
-            if age_seconds < settings.device_online_threshold_seconds
+            if age_seconds < self.online_threshold_seconds
             else "offline"
         )

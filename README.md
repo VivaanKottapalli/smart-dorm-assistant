@@ -1,256 +1,261 @@
-# Smart Dorm Assistant
+<div align="center">
+  <img src="frontend/src/assets/hero.png" alt="Smart Dorm Assistant device concept" width="220" />
+  <h1>Smart Dorm Assistant</h1>
+  <p><strong>A production-minded IoT platform that turns room telemetry into live context, resilient history, and actionable device health.</strong></p>
 
-React/Vite dashboard, FastAPI API, PostgreSQL storage, and ESP32 sensor ingestion.
+  [![CI](https://github.com/VivaanKottapalli/smart-dorm-assistant/actions/workflows/ci.yml/badge.svg)](https://github.com/VivaanKottapalli/smart-dorm-assistant/actions/workflows/ci.yml)
+  ![React](https://img.shields.io/badge/React-19-61DAFB?logo=react&logoColor=061018)
+  ![FastAPI](https://img.shields.io/badge/FastAPI-Python-009688?logo=fastapi&logoColor=white)
+  ![ESP32](https://img.shields.io/badge/ESP32-Firmware-E7352C?logo=espressif&logoColor=white)
+  ![PostgreSQL](https://img.shields.io/badge/PostgreSQL-17-4169E1?logo=postgresql&logoColor=white)
+</div>
 
-The authenticated dashboard uses a device-scoped WebSocket for immediate
-updates and keeps HTTP polling as a fallback and periodic reconciliation path.
+Smart Dorm Assistant is an end-to-end embedded and full-stack project built by
+[Vivaan Kottapalli](https://github.com/VivaanKottapalli). An ESP32 measures the
+room, preserves readings through network failures, and authenticates directly
+to a FastAPI service. React presents the latest conditions, historical trends,
+device health, alerts, sharing, onboarding, and firmware updates in one
+responsive interface.
 
-## Local setup (PowerShell)
+This repository is intentionally more than a dashboard demo: it includes the
+firmware state machines, database migrations, ownership model, idempotent
+ingestion, failure recovery, real-time transport, automated tests, CI, and
+deployment documentation needed to explain how the system behaves when the
+network, browser, backend, or physical device fails.
 
-Start a local PostgreSQL service and create an empty `smart_dorm` database.
+> **Status:** v1.0 release candidate. The current physical prototype measures
+> temperature and humidity with a DHT11 and drives an SSD1306 OLED. Light and
+> noise contracts are supported end to end, but their production sensor parts
+> and GPIOs are deliberately not claimed as finalized. See the
+> [release report](docs/V1_RELEASE_REPORT.md) and
+> [Revision A hardware specification](hardware/rev-a/HARDWARE_SPEC.md).
 
-Backend:
+## Product flow
+
+1. A user registers and creates a monitor in the dashboard.
+2. The dashboard generates a short-lived, one-use setup code.
+3. The ESP32 exposes a password-protected setup network and captive portal.
+4. The physical device—not React—exchanges the code for its permanent key.
+5. Readings are buffered locally, ingested idempotently, stored in PostgreSQL,
+   and broadcast to authorized dashboard sessions.
+6. The user receives live conditions, historical context, device health,
+   configurable alerts, and owner-approved OTA controls.
+
+## What makes the project technically interesting
+
+| Area | Engineering work |
+| --- | --- |
+| Secure onboarding | One-use hashed setup codes, hardware binding, atomic credential activation, NVS CRC protection, no permanent key exposure to the browser |
+| Reliable telemetry | Bounded LittleFS queue, power-loss recovery, oldest-first replay, exponential backoff, device-generated event IDs, database idempotency |
+| Real-time UX | Device-scoped WebSocket tickets, reconnect backoff with jitter, duplicate suppression, HTTP reconciliation fallback |
+| Device lifecycle | Ownership and sharing roles, rename/disable/delete, key rotation, automatic return to setup when credentials are revoked |
+| Actionable alerts | Duration gates, hysteresis, cooldown, acknowledgement/resolution lifecycle, offline detection, browser-open notifications |
+| Safe OTA | Owner approval, semantic-version rules, hardware compatibility, SHA-256 and size verification, dual-image partitions, failure reporting |
+| Product frontend | Cinematic public site, responsive authenticated workspace, reduced-motion support, accessible dialogs and controls |
+| Delivery discipline | Alembic-only schema ownership, Docker Compose, health/readiness probes, security headers, CI across Python, React, and ESP32 builds |
+
+## Architecture
+
+```mermaid
+flowchart LR
+    Sensors["DHT11 + expansion sensors"] --> ESP["ESP32 firmware"]
+    OLED["SSD1306 OLED"] <--> ESP
+    ESP --> Queue["LittleFS durable queue"]
+    Queue -->|"X-Device-API-Key + event_id"| API["FastAPI services"]
+    API --> DB[("PostgreSQL")]
+    API --> Rules["Alert evaluation"]
+    API --> OTA["Firmware release service"]
+    API -->|"scoped WebSocket"| UI["React dashboard"]
+    DB --> UI
+    Owner["Authenticated owner"] -->|"one-use setup code"| ESP
+```
+
+Human and device identities are deliberately separate. Users authenticate with
+JWTs; ESP32 devices use high-entropy device keys. PostgreSQL stores only the
+SHA-256 digest of each device key. Telemetry is committed before optional alert
+evaluation and broadcasting, so a live-client failure cannot erase a reading.
+
+Read the [architecture deep dive](docs/ARCHITECTURE.md) or the concise
+[engineering case study](docs/ENGINEERING_CASE_STUDY.md).
+
+## Features
+
+### Firmware and hardware
+
+- FreeRTOS tasks for sensing, provisioning, telemetry, OLED rendering, buttons,
+  heartbeat, and OTA
+- SSD1306 Boot, Home, Environment, Score, Device, Alerts, Setup, and Quick
+  Actions screens
+- Captive-portal and Chrome/Edge Web Serial provisioning
+- Versioned, CRC-protected two-slot credentials in NVS
+- Persistent, bounded telemetry buffering with corrupt-record recovery
+- Non-aggressive retry classification and automatic revoked-device reset
+- Dual-image OTA partition layout with recovery-oriented state reporting
+
+### Backend
+
+- FastAPI service layer with normalized errors and request IDs
+- PostgreSQL models and seven Alembic migrations
+- JWT authentication, device ownership, viewer/manager sharing, and invitations
+- Device-key authentication with hashed-at-rest credentials
+- Single and batch idempotent telemetry ingestion
+- Historical queries, SQL summaries, device status, alerts, and firmware APIs
+- Device-scoped WebSockets with short-lived handshake tickets
+- CORS validation, payload limits, security headers, credential-safe logging,
+  and bounded authentication throttling
+
+### Frontend
+
+- React/Vite landing page and authenticated workspace
+- Overview, Analytics, Devices, and Settings experiences
+- Guided monitor creation, QR/setup-code onboarding, and USB configuration
+- Live readings, reconnect state, charts, recommendations, and device metadata
+- Alert center, preferences, acknowledgement, and respectful notification opt-in
+- Firmware controls and role-aware device sharing
+- Responsive layouts, keyboard support, and `prefers-reduced-motion` behavior
+
+## Technology
+
+| Layer | Stack |
+| --- | --- |
+| Device | ESP32 Arduino core, C++17 policy helpers, FreeRTOS, LittleFS, NVS, SSD1306, DHT11 |
+| API | Python, FastAPI, SQLAlchemy, Pydantic, Alembic, JWT/bcrypt |
+| Data | PostgreSQL 17 |
+| Web | React 19, Vite, Recharts, Framer Motion, GSAP, Lenis |
+| Realtime | Native WebSockets with scoped tickets and HTTP reconciliation |
+| Delivery | Docker Compose, nginx, GitHub Actions, Pytest, Vitest, Ruff, ESLint |
+
+## Repository map
+
+```text
+smart-dorm-assistant/
+├── backend/
+│   ├── app/                 # routers, services, models, schemas, security
+│   ├── alembic/             # versioned PostgreSQL migrations
+│   ├── tests/               # API, security, alerts, OTA, onboarding tests
+│   └── Dockerfile
+├── frontend/
+│   ├── src/components/      # onboarding, alerts, sharing, firmware controls
+│   ├── src/pages/           # public landing experience
+│   ├── src/hooks/           # WebSocket and viewport behavior
+│   └── Dockerfile
+├── esp32/                   # complete firmware, partitions, policy tests
+├── hardware/rev-a/          # PCB specification and explicit design gates
+├── docs/                    # architecture, API, deployment, release evidence
+├── compose.yaml
+└── .github/workflows/ci.yml
+```
+
+## Run locally
+
+### Prerequisites
+
+- Python 3.11+
+- Node.js 22+
+- PostgreSQL 15+
+- Arduino IDE/CLI only when building or flashing firmware
+
+### Backend
 
 ```powershell
 cd backend
 Copy-Item .env.example .env
 python -m venv venv
 .\venv\Scripts\Activate.ps1
-python -m pip install -r requirements.txt
+python -m pip install -r requirements-dev.txt
 python -m alembic upgrade head
-uvicorn main:app --reload --host 0.0.0.0 --port 8010
+uvicorn app.main:app --reload --host 0.0.0.0 --port 8010
 ```
 
-The API intentionally does not create or change tables at startup. Alembic owns
-schema changes.
+Set a real `DATABASE_URL` and a random `JWT_SECRET_KEY` in `backend/.env`.
+FastAPI never creates or changes tables at startup; Alembic owns the schema.
 
-Frontend (a second terminal):
+### Frontend
 
 ```powershell
 cd frontend
 Copy-Item .env.example .env
-npm install
+npm ci
 npm run dev
 ```
 
-Open `http://localhost:5173`. Vite may use port 5174 when 5173 is occupied.
+Open [http://localhost:5173](http://localhost:5173). API documentation is
+available at [http://localhost:8010/docs](http://localhost:8010/docs).
 
-## Frontend routes
+### Docker Compose
 
-| Route | Purpose |
-| --- | --- |
-| `/` | Public cinematic product landing page |
-| `/login` | Existing JWT sign-in flow |
-| `/register` | Existing account registration flow |
-| `/dashboard` | Authenticated live monitoring dashboard |
+```powershell
+Copy-Item .env.docker.example .env
+# Replace the example database and JWT secrets first.
+docker compose up --build
+```
 
-Public calls to action preserve authentication state: signed-out visitors are
-sent to registration or sign-in, while signed-in visitors go directly to the
-dashboard. Direct dashboard visits without a token redirect to `/login`.
+The production frontend is then served on `http://localhost:8080`. See
+[deployment](docs/DEPLOYMENT.md) for TLS, LAN-device access, health checks,
+volumes, and production boundaries.
 
-## Landing-page architecture
+### Firmware
 
-The landing page lives in `frontend/src/pages/LandingPage.jsx`. Its reusable
-sections are in `frontend/src/components/landing/`:
+The firmware build, partition-size check, wiring assumptions, serial setup,
+flashing steps, screen behavior, and physical verification matrix are in the
+[ESP32 guide](esp32/README.md). Never commit `esp32/secrets.h`.
 
-- `Navbar.jsx` — fixed navigation, section links, auth routes, and mobile menu
-- `HeroSection.jsx` and `ProductVisual.jsx` — editorial hero and CSS-built device
-- `ImpactSection.jsx` — light editorial chapter explaining why combined signals matter
-- `ScrollStory.jsx` plus the stage components — pinned four-stage hardware-to-intelligence story
-- `DashboardPreview.jsx` — public sample preview; the authenticated dashboard
-  continues to use live API data in `App.jsx`
-- `InsideDeviceSection.jsx` — exploded sensor and ESP32 hardware view
-- `ArchitectureSection.jsx` — curved, animated room-to-dashboard data journey
-- `AnalyticsStorySection.jsx` — full-width historical pattern visualization
-- `FinalCTA.jsx`, `Footer.jsx`, and `Primitives.jsx` — reusable closing UI
-
-The visual tokens and responsive system are in
-`frontend/src/styles/design-tokens.css` and
-`frontend/src/styles/landing.css`. Authentication and every authenticated screen
-share the same near-black visual system in `frontend/src/App.css`, with a
-different composition for overview, analytics, devices, and settings.
-
-## Animation system
-
-- Framer Motion handles component entrances, one-time chart drawing, and card
-  transitions.
-- GSAP ScrollTrigger pins and scrubs the four-stage desktop hardware story.
-- Lenis smooths wheel scrolling without hijacking navigation.
-- Mobile and tablet layouts use a stacked version of the story instead of the
-  desktop pinned scene.
-- `prefers-reduced-motion` disables smooth scrolling and pinning, shortens CSS
-  motion to a static presentation, and keeps every story stage readable.
-- All animation effects and event listeners include cleanup on unmount.
-
-The landing dependencies added for this system are `framer-motion`, `gsap`,
-and `lenis`. A small History API router in `frontend/src/navigation.jsx` keeps
-the four application routes lightweight. Recharts remains the chart library
-for the authenticated dashboard.
-
-## Validation
+## Quality gates
 
 ```powershell
 cd backend
-.\venv\Scripts\Activate.ps1
-pytest -q
-python -m alembic current
+.\venv\Scripts\python.exe -m ruff check app tests
+.\venv\Scripts\python.exe -m compileall -q app
+.\venv\Scripts\python.exe -m pytest -q
+.\venv\Scripts\python.exe -m alembic check
 
 cd ..\frontend
-npm test
 npm run lint
+npm test
 npm run build
 ```
 
-With the backend running, verify:
+GitHub Actions additionally runs dependency audits, native C++ policy tests,
+the complete pinned ESP32 build, and the OTA-slot size gate. Physical hardware
+and Docker Engine checks remain explicitly separate from simulated or static
+verification.
 
-- `http://127.0.0.1:8010/health`
-- `http://127.0.0.1:8010/ready`
-- `http://127.0.0.1:8010/docs`
+## Security and design boundaries
 
-## Backend architecture
+- Production requires HTTPS/WSS, an explicit CORS allowlist, strong independent
+  secrets, and an edge rate limiter.
+- The current WebSocket registry and application throttles are process-local;
+  run one API worker until shared pub/sub and distributed limits are introduced.
+- OTA binaries are authenticated and SHA-256 verified but are not yet digitally
+  signed.
+- Browser notifications work while the app is open; background push is not
+  claimed.
+- The current browser JWT uses local storage. A documented secure-cookie,
+  refresh-token, revocation, and CSRF migration remains future hardening.
+- The PCB Revision A directory is a specification and design-input gate, not a
+  fabricated claim of a production board.
 
-The compatibility entry point remains `backend/main.py`, so existing launch
-commands keep working. Application code is organized under `backend/app/`:
+These boundaries are documented because engineering judgment includes knowing
+what a system does **not** guarantee.
 
-```text
-app/
-  main.py            app creation, middleware, health, readiness
-  config.py          validated environment settings
-  database.py        engine and session factory
-  dependencies.py    database and current-user dependencies
-  security.py        password, JWT, and device-key primitives
-  exceptions.py      normalized API errors
-  models/            Users, devices, readings, alerts, firmware releases/updates
-  schemas/           auth, device, and reading contracts
-  routers/           HTTP endpoints
-  services/          transactions and business rules
-  utils/             UTC and validation helpers
-```
+## Documentation
 
-`User.devices` and `Device.readings` are bidirectional relationships. Both
-foreign keys use deliberate delete cascades. Passwords use bcrypt. Device keys
-contain high-entropy random data, but PostgreSQL stores only their SHA-256
-digest and a non-secret short prefix.
+- [Engineering case study](docs/ENGINEERING_CASE_STUDY.md)
+- [Architecture](docs/ARCHITECTURE.md)
+- [API guide](docs/API.md)
+- [Secure onboarding and sharing](docs/ONBOARDING_AND_SHARING.md)
+- [Deployment](docs/DEPLOYMENT.md)
+- [Operations, alerts, and OTA](backend/OPERATIONS.md)
+- [Firmware and physical verification](esp32/README.md)
+- [Revision A hardware specification](hardware/rev-a/HARDWARE_SPEC.md)
+- [Release checklist](docs/RELEASE.md)
+- [Verification report](docs/V1_RELEASE_REPORT.md)
+- [Security policy](SECURITY.md)
+- [Contributing](CONTRIBUTING.md)
+- [Changelog](CHANGELOG.md)
 
-## Environment configuration
+## Author
 
-Copy `backend/.env.example` to `backend/.env`. Required values are
-`DATABASE_URL` and `JWT_SECRET_KEY`. Other settings control JWT lifetime,
-CORS origins, environment, log level, and the online threshold. Production
-startup rejects a short JWT secret or missing explicit CORS origins.
-
-## Migrations
-
-Fresh empty database:
-
-```powershell
-cd backend
-python -m alembic upgrade head
-```
-
-This repository originally created its development tables without Alembic. For
-an existing pre-Alembic database only, preserve the data with this one-time
-baseline:
-
-```powershell
-# Apply the idempotent compatibility SQL with your PostgreSQL client.
-psql "<database-url>" -f migration.sql
-python -m alembic stamp 0002_phase2_device_fields
-python -m alembic upgrade head
-```
-
-Use `python -m alembic current` to inspect the current revision. Never stamp an
-empty database; run `upgrade head` instead. The normalization migration can
-automatically backfill legacy unowned readings only when one existing device is
-unambiguous. Otherwise set `LEGACY_READING_DEVICE_ID` to the intended existing
-device ID and rerun the upgrade.
-
-## Reading APIs
-
-- `GET /devices/{id}/readings` supports `limit` (default 100, maximum 500),
-  `offset`, `from`, `to`, and `order=asc|desc`.
-- `GET /devices/{id}/readings/latest` returns one reading or `null`.
-- `GET /devices/{id}/readings/summary` uses SQL aggregation for latest,
-  averages, minimums, maximums, and count.
-- The existing `/history` and `/stats` routes remain compatible with the
-  dashboard.
-- `POST /devices/{id}/ws-ticket` issues a short-lived ticket after normal JWT
-  authentication and ownership checks.
-- `WS /ws/devices/{id}` streams committed readings only to authorized
-  subscribers for that device.
-- `POST /api/device/telemetry/batch` ingests up to 25 device-authenticated,
-  idempotent buffered readings and reports each result independently.
-
-`from` and `to` accept ISO-8601 timestamps. Every route verifies ownership
-before querying and no history route returns an unlimited result set.
-
-## Real-time transport
-
-The browser never places its long-lived access token, device API key, or
-short-lived ticket in the WebSocket URL. It first requests a 30-second,
-device-scoped ticket over the authenticated HTTP API, then sends that ticket in
-the WebSocket subprotocol handshake. Reconnects use
-exponential backoff with jitter, from roughly one second up to 30 seconds.
-While live, the dashboard performs a 90-second reconciliation poll; while
-disconnected, it polls every 7.5 seconds. Reading IDs prevent duplicates across
-both paths.
-
-The Phase 4 connection manager is process-local. Run one backend worker for live
-broadcasting; a future multi-instance deployment will need shared pub/sub.
-
-## Alerts and firmware updates
-
-The authenticated dashboard includes a live alert bell/panel, unread state,
-active/resolved filters, acknowledgement, per-device thresholds, duration,
-cooldown, hysteresis, and explicit opt-in browser notifications. Browser
-notifications work while the page is open; no service-worker background push
-is claimed.
-
-Device cards show the installed/current release, release notes, availability,
-update confirmation, state/progress, failures, and the last attempt. Firmware
-files are registered only by the trusted local CLI. Owners approve an update;
-the device then downloads only its approved release using device-key
-authentication and reports validated state transitions.
-
-Operational details, default alert rules, release commands, recovery, and
-security limitations are in
-[`backend/OPERATIONS.md`](backend/OPERATIONS.md).
-
-## Error responses
-
-API failures use one shape:
-
-```json
-{
-  "error": {
-    "code": "DEVICE_NOT_FOUND",
-    "message": "The requested device could not be found.",
-    "details": null
-  }
-}
-```
-
-Validation errors keep safe field locations and messages without echoing
-passwords, tokens, or device keys. `/health` checks the application process;
-`/ready` additionally checks database connectivity.
-
-## ESP32
-
-Create a device using authenticated `POST /devices`. Copy the returned
-`api_key` immediately; only its SHA-256 hash is stored. Set the firmware URL to
-`http://<computer-lan-ip>:8010/api/device/readings`, add the key as
-`X-Device-API-Key`, and never
-commit Wi-Fi credentials or the device key.
-
-Human routes use `Authorization: Bearer <JWT>`. ESP32 ingestion uses only
-`X-Device-API-Key`; it does not use a human JWT. The legacy `/ingest` route and
-`X-Device-Key` header remain available for already-flashed devices.
-
-The ESP32 now runs sensor collection, Wi-Fi maintenance, persistent telemetry,
-secure OTA, OLED rendering, buttons, and heartbeat tracking as independent
-FreeRTOS tasks. Its
-monochrome SSD1306 UI includes Boot, Home, Environment, Score, Device, Alerts,
-Setup, and Quick Actions screens. See [`esp32/README.md`](esp32/README.md) for
-the queue format and loss policy, retry/idempotency behavior, OTA partition and
-recovery design, screen mockups, configuration, build command, and physical
-verification checklist.
+Designed and implemented by
+**[Vivaan Kottapalli](https://github.com/VivaanKottapalli)** as a portfolio-scale
+embedded systems and full-stack engineering project.

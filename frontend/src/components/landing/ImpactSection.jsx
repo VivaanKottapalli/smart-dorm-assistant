@@ -3,6 +3,7 @@ import { motion } from 'framer-motion'
 import { useInView } from 'framer-motion'
 import { Container } from './Primitives'
 import { useReducedMotion } from '../../hooks/useReducedMotion'
+import { MaskedText } from '../../motion/MotionPrimitives'
 
 const signals = [
   { value: 4, suffix: '', label: 'room signals', note: 'read together' },
@@ -37,24 +38,13 @@ export default function ImpactSection() {
           >
             YOUR ROOM SHAPES YOUR DAY
           </motion.p>
-          <h2 aria-label="Comfort is not a guess. It is a pattern.">
-            {['Comfort is not a guess.', 'It is a pattern.'].map((line, index) => (
-              <span className="sd-impact__line" key={line}>
-                <motion.span
-                  initial={{ y: '110%' }}
-                  whileInView={{ y: 0 }}
-                  viewport={{ once: true, amount: 0.7 }}
-                  transition={{
-                    duration: 0.9,
-                    delay: index * 0.12,
-                    ease: [0.16, 1, 0.3, 1]
-                  }}
-                >
-                  {line}
-                </motion.span>
-              </span>
-            ))}
-          </h2>
+          <MaskedText
+            as="h2"
+            lines={['Comfort is not a guess.', 'It is a pattern.']}
+            ariaLabel="Comfort is not a guess. It is a pattern."
+            lineClassName="sd-impact__line"
+            amount={0.08}
+          />
           <motion.p
             initial={{ opacity: 0, filter: 'blur(9px)' }}
             whileInView={{ opacity: 1, filter: 'blur(0px)' }}

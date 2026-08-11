@@ -1,6 +1,6 @@
+import re
 from dataclasses import dataclass
 from pathlib import Path
-import re
 
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
@@ -18,7 +18,6 @@ from app.schemas import DeviceFirmwareReport
 from app.services.devices import owned_device
 from app.utils.datetime import utc_now
 
-
 SEMVER_PATTERN = re.compile(
     r"^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)"
     r"(?:-([0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*))?$"
@@ -34,14 +33,25 @@ class SemanticVersion:
     patch: int
     # Stable releases sort after pre-releases of the same numeric version.
     stable: int
-    prerelease: tuple[str, ...]
+    prerelease: tuple[tuple[int, int | str], ...]
 
 
 def parse_semver(value: str) -> SemanticVersion:
     match = SEMVER_PATTERN.fullmatch(value.strip())
     if not match:
         raise ValueError("Version must use semantic versioning such as 1.2.0.")
-    prerelease = tuple((match.group(4) or "").split(".")) if match.group(4) else ()
+    prerelease_parts = (
+        tuple((match.group(4) or "").split(".")) if match.group(4) else ()
+    )
+    if any(
+        part.isdigit() and len(part) > 1 and part.startswith("0")
+        for part in prerelease_parts
+    ):
+        raise ValueError("Numeric pre-release identifiers cannot have leading zeros.")
+    prerelease = tuple(
+        (0, int(part)) if part.isdigit() else (1, part)
+        for part in prerelease_parts
+    )
     return SemanticVersion(
         int(match.group(1)),
         int(match.group(2)),
@@ -310,7 +320,11 @@ def report_device_update(
 
     now = utc_now()
     update.state = requested.value
-    update.progress_percent = report.progress_percent
+    if report.progress_percent is not None:
+        update.progress_percent = max(
+            report.progress_percent,
+            update.progress_percent or 0,
+        )
     update.status_message = report.message
     update.failure_code = report.failure_code
     update.last_reported_at = now

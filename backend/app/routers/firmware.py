@@ -4,9 +4,10 @@ from fastapi import APIRouter, Depends, Header, Query, Request
 from fastapi.responses import FileResponse
 from sqlalchemy.orm import Session
 
+from app.config import settings
 from app.dependencies import get_current_user, get_db
 from app.exceptions import AppError
-from app.firmware_types import FirmwareChannel, TERMINAL_UPDATE_STATES
+from app.firmware_types import TERMINAL_UPDATE_STATES, FirmwareChannel
 from app.models import User
 from app.schemas import (
     DeviceFirmwareReport,
@@ -16,6 +17,7 @@ from app.schemas import (
     FirmwareUpdateRequest,
     PendingFirmwareResponse,
 )
+from app.services.devices import owned_device
 from app.services.firmware import (
     compatible_releases,
     firmware_file_path,
@@ -28,11 +30,8 @@ from app.services.firmware import (
     request_firmware_update,
     update_payload,
 )
-from app.services.devices import owned_device
 from app.services.readings import authenticate_device
 from app.services.websockets import connection_manager
-from app.config import settings
-
 
 router = APIRouter(tags=["Firmware"])
 _last_device_check: dict[int, float] = {}

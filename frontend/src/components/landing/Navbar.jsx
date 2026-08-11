@@ -87,13 +87,18 @@ export default function Navbar({ authenticated }) {
           <span>Smart Dorm</span>
         </a>
 
-        <nav className={`sd-nav__menu ${menuOpen ? 'is-open' : ''}`} aria-label="Main navigation">
+        <nav
+          className={`sd-nav__menu ${menuOpen ? 'is-open' : ''}`}
+          id="landing-navigation"
+          aria-label="Main navigation"
+        >
           {links.map(([label, target]) => (
             <a
               className={activeSection === target ? 'is-active' : ''}
               href={target}
               onClick={event => scrollTo(event, target)}
               key={target}
+              aria-current={activeSection === target ? 'location' : undefined}
             >
               {label}
             </a>
@@ -114,6 +119,7 @@ export default function Navbar({ authenticated }) {
           className={`sd-nav__toggle ${menuOpen ? 'is-open' : ''}`}
           aria-label={menuOpen ? 'Close navigation menu' : 'Open navigation menu'}
           aria-expanded={menuOpen}
+          aria-controls="landing-navigation"
           onClick={() => setMenuOpen(current => !current)}
         >
           <span />

@@ -6,6 +6,7 @@ export const LIVE_RECONCILIATION_INTERVAL = 90_000
 export const FALLBACK_POLL_INTERVAL = 7_500
 const BACKOFF_DELAYS = [1_000, 2_000, 4_000, 8_000, 15_000, 30_000]
 const STABLE_CONNECTION_MS = 5_000
+const RECENT_READING_ID_LIMIT = 512
 
 
 export function pollingIntervalForConnection(connectionStatus) {
@@ -38,6 +39,7 @@ export function useDeviceWebSocket({
   onDeviceStatus,
   onAlert,
   onFirmwareUpdate,
+  onOnboarding,
   onUnauthorized
 }) {
   const [connectionStatus, setConnectionStatus] = useState('idle')
@@ -50,6 +52,7 @@ export function useDeviceWebSocket({
     onDeviceStatus,
     onAlert,
     onFirmwareUpdate,
+    onOnboarding,
     onUnauthorized
   })
 
@@ -59,6 +62,7 @@ export function useDeviceWebSocket({
       onDeviceStatus,
       onAlert,
       onFirmwareUpdate,
+      onOnboarding,
       onUnauthorized
     }
   }, [
@@ -66,6 +70,7 @@ export function useDeviceWebSocket({
     onDeviceStatus,
     onAlert,
     onFirmwareUpdate,
+    onOnboarding,
     onUnauthorized
   ])
 
@@ -184,6 +189,9 @@ export function useDeviceWebSocket({
             const readingId = String(message.reading.id)
             if (seenReadingIds.has(readingId)) return
             seenReadingIds.add(readingId)
+            if (seenReadingIds.size > RECENT_READING_ID_LIMIT) {
+              seenReadingIds.delete(seenReadingIds.values().next().value)
+            }
             callbacksRef.current.onReading?.(message.reading, message.device_id)
             return
           }
@@ -204,6 +212,14 @@ export function useDeviceWebSocket({
 
           if (message.type === 'firmware_update' && message.update) {
             callbacksRef.current.onFirmwareUpdate?.(message.update, deviceId)
+            return
+          }
+
+          if (
+            message.type.startsWith('onboarding.') &&
+            message.onboarding
+          ) {
+            callbacksRef.current.onOnboarding?.(message.onboarding, deviceId)
           }
         }
 

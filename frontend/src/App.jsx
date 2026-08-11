@@ -1,4 +1,12 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import {
+  lazy,
+  Suspense,
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState
+} from 'react'
 import { AnimatePresence, motion } from 'framer-motion'
 import './App.css'
 import {
@@ -18,29 +26,34 @@ import {
   useDeviceWebSocket
 } from './hooks/useDeviceWebSocket'
 import {
-  AddDeviceModal,
   DeleteDeviceModal,
   DeviceActionModal,
-  DeviceKeyModal,
   EditDeviceModal
 } from './components/DeviceOnboarding'
+import { DeviceOnboardingWizard } from './components/OnboardingWizard'
+import {
+  PendingSharingInvitations,
+  ShareMonitorModal
+} from './components/DeviceSharing'
 import { AlertsCenter } from './components/AlertsCenter'
 import { alertLabel } from './components/alertLabels'
 import { FirmwareControls } from './components/FirmwareControls'
-
+import { getDeviceStatus, greetingForDate } from './dashboardUtils'
 import {
-  LineChart,
-  Line,
-  XAxis,
-  YAxis,
-  CartesianGrid,
-  Tooltip,
-  ResponsiveContainer
-} from 'recharts'
+  MaskedText,
+  PageTransition,
+  Reveal,
+  StaggerGroup,
+  StaggerItem
+} from './motion/MotionPrimitives'
+import { MOTION } from './motion/tokens'
+
+const SensorChart = lazy(() => import('./components/SensorChart'))
 
 function App() {
   const { navigate, pathname } = useRouter()
   usePointerGlow()
+  const reducedMotion = useReducedMotion()
   const dashboardVisible = pathname === '/dashboard'
   const [authenticated, setAuthenticated] = useState(
     Boolean(localStorage.getItem(TOKEN_KEY))
@@ -72,7 +85,8 @@ function App() {
   const [statusNow, setStatusNow] = useState(() => Date.now())
   const [backendStatus, setBackendStatus] = useState('unknown')
   const [addDeviceOpen, setAddDeviceOpen] = useState(false)
-  const [createdDeviceCredentials, setCreatedDeviceCredentials] = useState(null)
+  const [resumeOnboardingDeviceId, setResumeOnboardingDeviceId] = useState(null)
+  const [onboardingLiveUpdate, setOnboardingLiveUpdate] = useState(null)
   const [editingDevice, setEditingDevice] = useState(null)
   const [deletingDevice, setDeletingDevice] = useState(null)
   const [deviceAction, setDeviceAction] = useState(null)
@@ -83,6 +97,9 @@ function App() {
     typeof Notification === 'undefined' ? 'unsupported' : Notification.permission
   ))
   const [firmwareUpdates, setFirmwareUpdates] = useState({})
+  const [sharingDevice, setSharingDevice] = useState(null)
+  const [sharingInvitations, setSharingInvitations] = useState([])
+  const [acceptingInvitationId, setAcceptingInvitationId] = useState('')
   const statsRef = useRef(null)
   const seenReadingIdsRef = useRef(new Set())
   const alertPreferencesRef = useRef([])
@@ -184,8 +201,9 @@ function App() {
     localStorage.removeItem(USER_KEY)
     setCurrentUser(null)
     setAuthenticated(false)
-    setCreatedDeviceCredentials(null)
+    setOnboardingLiveUpdate(null)
     setAddDeviceOpen(false)
+    setResumeOnboardingDeviceId(null)
     setEditingDevice(null)
     setDeletingDevice(null)
     setDeviceAction(null)
@@ -193,6 +211,9 @@ function App() {
     setAlertPreferences([])
     setAlertsOpen(false)
     setFirmwareUpdates({})
+    setSharingDevice(null)
+    setSharingInvitations([])
+    setAcceptingInvitationId('')
     setBackendStatus('unknown')
     navigate('/login', { replace: true })
   }, [navigate])
@@ -328,6 +349,24 @@ function App() {
     }
   }, [])
 
+  const applyLiveOnboarding = useCallback((update, messageDeviceId) => {
+    setOnboardingLiveUpdate({
+      ...update,
+      device_id: messageDeviceId
+    })
+    if (update.status === 'connected') {
+      setDevices(current => current.map(device => (
+        String(device.id) === String(messageDeviceId)
+          ? {
+              ...device,
+              status: 'online',
+              firmware_version: update.firmware_version || device.firmware_version
+            }
+          : device
+      )))
+    }
+  }, [])
+
   const websocketEnabled = Boolean(
     authenticated &&
     dashboardVisible &&
@@ -344,16 +383,13 @@ function App() {
     onDeviceStatus: applyLiveDeviceStatus,
     onAlert: applyLiveAlert,
     onFirmwareUpdate: applyLiveFirmwareUpdate,
+    onOnboarding: applyLiveOnboarding,
     onUnauthorized: logout
   })
   const pollingInterval = pollingIntervalForConnection(connectionStatus)
 
-  const handleCreateDevice = useCallback(async deviceData => {
-    const created = await apiRequest('/devices', {
-      method: 'POST',
-      body: JSON.stringify(deviceData)
-    })
-    const { api_key: apiKey, ...publicDevice } = created
+  const handleOnboardingCreated = useCallback(async onboarding => {
+    const publicDevice = onboarding.device
     try {
       const refreshedDevices = await apiRequest('/devices')
       setDevices(Array.isArray(refreshedDevices) ? refreshedDevices : [publicDevice])
@@ -363,17 +399,26 @@ function App() {
         publicDevice
       ])
     }
-    setSelectedDeviceId(String(created.id))
+    setSelectedDeviceId(String(publicDevice.id))
     clearDeviceData()
     setLoading(true)
     setError('')
-    setAddDeviceOpen(false)
-    setCreatedDeviceCredentials({
-      name: created.name,
-      apiKey
-    })
-    return created
+    setOnboardingLiveUpdate(onboarding)
+    setResumeOnboardingDeviceId(null)
+    return onboarding
   }, [clearDeviceData])
+
+  const openNewDeviceSetup = useCallback(() => {
+    setResumeOnboardingDeviceId(null)
+    setOnboardingLiveUpdate(null)
+    setAddDeviceOpen(true)
+  }, [])
+
+  const resumeDeviceSetup = useCallback(deviceId => {
+    setResumeOnboardingDeviceId(deviceId)
+    setOnboardingLiveUpdate(null)
+    setAddDeviceOpen(true)
+  }, [])
 
   const handleEditDevice = useCallback(async (deviceId, values) => {
     const updated = await apiRequest(`/devices/${deviceId}`, {
@@ -388,21 +433,17 @@ function App() {
   }, [])
 
   const handleRotateDeviceKey = useCallback(async deviceId => {
-    const rotated = await apiRequest(`/devices/${deviceId}/rotate-key`, {
+    const onboarding = await apiRequest(
+      `/devices/${deviceId}/onboarding/rotate-credential`,
+      {
       method: 'POST'
-    })
-    const refreshed = await apiRequest(`/devices/${deviceId}`)
-    setDevices(current => current.map(device =>
-      device.id === refreshed.id ? refreshed : device
-    ))
+      }
+    )
     setDeviceAction(null)
-    setCreatedDeviceCredentials({
-      name: rotated.name,
-      apiKey: rotated.api_key,
-      eyebrow: 'KEY ROTATED',
-      title: 'New device key created'
-    })
-    return rotated
+    setResumeOnboardingDeviceId(null)
+    setOnboardingLiveUpdate(onboarding)
+    setAddDeviceOpen(true)
+    return onboarding
   }, [])
 
   const handleSetDeviceEnabled = useCallback(async deviceId => {
@@ -432,6 +473,42 @@ function App() {
     }
     setDeletingDevice(null)
   }, [clearDeviceData, selectedDeviceId])
+
+  const refreshSharingInvitations = useCallback(async signal => {
+    const data = await apiRequest('/sharing/invitations', { signal })
+    setSharingInvitations(Array.isArray(data) ? data : [])
+  }, [])
+
+  const handleAcceptSharingInvitation = useCallback(async invitationId => {
+    setAcceptingInvitationId(invitationId)
+    try {
+      await apiRequest(`/sharing/invitations/${invitationId}/accept`, {
+        method: 'POST'
+      })
+      const [refreshedDevices, refreshedInvitations] = await Promise.all([
+        apiRequest('/devices'),
+        apiRequest('/sharing/invitations')
+      ])
+      setDevices(Array.isArray(refreshedDevices) ? refreshedDevices : [])
+      setSharingInvitations(
+        Array.isArray(refreshedInvitations) ? refreshedInvitations : []
+      )
+    } catch (acceptError) {
+      setError(getApiErrorMessage(acceptError))
+    } finally {
+      setAcceptingInvitationId('')
+    }
+  }, [])
+
+  const handleLeaveSharedDevice = useCallback(async deviceId => {
+    await apiRequest(`/devices/${deviceId}/sharing/leave`, { method: 'POST' })
+    const refreshed = await apiRequest('/devices')
+    const nextDevices = Array.isArray(refreshed) ? refreshed : []
+    setDevices(nextDevices)
+    if (String(selectedDeviceId) === String(deviceId)) {
+      selectDevice(nextDevices[0]?.id || '')
+    }
+  }, [selectDevice, selectedDeviceId])
 
   const fetchAlerts = useCallback(async signal => {
     const data = await apiRequest('/alerts?limit=200', { signal })
@@ -549,6 +626,24 @@ function App() {
   useEffect(() => {
     if (!authenticated || !dashboardVisible) return undefined
     const controller = new AbortController()
+    const load = () => refreshSharingInvitations(controller.signal).catch(
+      invitationError => {
+        if (!['aborted', 'session_expired', 'invalid_token'].includes(invitationError.code)) {
+          setError(getApiErrorMessage(invitationError))
+        }
+      }
+    )
+    load()
+    const interval = window.setInterval(load, 60_000)
+    return () => {
+      controller.abort()
+      window.clearInterval(interval)
+    }
+  }, [authenticated, dashboardVisible, refreshSharingInvitations])
+
+  useEffect(() => {
+    if (!authenticated || !dashboardVisible) return undefined
+    const controller = new AbortController()
     const load = () => fetchAlerts(controller.signal).catch(fetchError => {
       if (!['aborted', 'session_expired', 'invalid_token'].includes(fetchError.code)) {
         console.warn('Alert refresh failed:', getApiErrorMessage(fetchError))
@@ -564,6 +659,14 @@ function App() {
 
   useEffect(() => {
     if (!authenticated || !dashboardVisible) return undefined
+    if (
+      !selectedDeviceId ||
+      !selectedDevice?.id ||
+      selectedDevice.access_role === 'viewer'
+    ) {
+      const clear = window.setTimeout(() => setAlertPreferences([]), 0)
+      return () => window.clearTimeout(clear)
+    }
     const controller = new AbortController()
     const load = window.setTimeout(() => {
       fetchAlertPreferences(selectedDeviceId, controller.signal).catch(fetchError => {
@@ -580,6 +683,8 @@ function App() {
     authenticated,
     dashboardVisible,
     selectedDeviceId,
+    selectedDevice?.id,
+    selectedDevice?.access_role,
     fetchAlertPreferences
   ])
 
@@ -615,9 +720,9 @@ function App() {
 
   if (pathname === '/') {
     return (
-      <RouteTransition routeKey={pathname}>
+      <PageTransition routeKey={pathname}>
         <LandingPage authenticated={authenticated} />
-      </RouteTransition>
+      </PageTransition>
     )
   }
 
@@ -626,7 +731,7 @@ function App() {
 
     const initialMode = pathname === '/register' ? 'register' : 'login'
     return (
-      <RouteTransition routeKey={pathname}>
+      <PageTransition routeKey={pathname}>
         <LoginScreen
           key={pathname}
           initialMode={initialMode}
@@ -634,7 +739,7 @@ function App() {
           onModeChange={mode => navigate(mode === 'register' ? '/register' : '/login')}
           onBack={() => navigate('/')}
         />
-      </RouteTransition>
+      </PageTransition>
     )
   }
 
@@ -642,8 +747,9 @@ function App() {
   if (!authenticated) return <Redirect to="/login" />
 
   return (
-    <RouteTransition routeKey={pathname}>
+    <PageTransition routeKey={pathname}>
     <div className="application-background">
+      <a className="skip-link" href="#workspace-main">Skip to main content</a>
       <div className={`app-shell ${sidebarCollapsed ? 'sidebar-is-collapsed' : ''}`}>
         <Sidebar
           activePage={activePage}
@@ -654,7 +760,7 @@ function App() {
           setCollapsed={setSidebarCollapsed}
         />
 
-        <main className="main-content">
+        <main className="main-content" id="workspace-main" tabIndex="-1">
           <Topbar
             devices={devices}
             selectedDeviceId={selectedDeviceId}
@@ -663,19 +769,23 @@ function App() {
             connectionStatus={connectionStatus}
             reconnectAttempt={reconnectAttempt}
             backendStatus={backendStatus}
-            onAddDevice={() => setAddDeviceOpen(true)}
+            onAddDevice={openNewDeviceSetup}
             unreadAlertCount={unreadAlertCount}
             onOpenAlerts={() => setAlertsOpen(true)}
+            alertsOpen={alertsOpen}
           />
 
           <AnimatePresence mode="wait">
           <motion.div
             key={activePage}
             className="page-transition"
-            initial={{ opacity: 0, y: 14 }}
+            initial={reducedMotion ? { opacity: 1 } : { opacity: 0, y: 14 }}
             animate={{ opacity: 1, y: 0 }}
-            exit={{ opacity: 0, y: -8 }}
-            transition={{ duration: 0.28, ease: [0.22, 1, 0.36, 1] }}
+            exit={reducedMotion ? { opacity: 1 } : { opacity: 0, y: -8 }}
+            transition={{
+              duration: reducedMotion ? 0 : MOTION.duration.route,
+              ease: MOTION.ease
+            }}
           >
             {activePage === 'dashboard' && (
               <DashboardPage
@@ -696,7 +806,7 @@ function App() {
                 history={history}
                 refresh={fetchData}
                 currentUser={currentUser}
-                onAddDevice={() => setAddDeviceOpen(true)}
+                onAddDevice={openNewDeviceSetup}
                 pollingInterval={pollingInterval}
               />
             )}
@@ -714,11 +824,17 @@ function App() {
                 selectedDeviceId={selectedDeviceId}
                 setSelectedDeviceId={selectDevice}
                 statusNow={statusNow}
-                onAddDevice={() => setAddDeviceOpen(true)}
+                onAddDevice={openNewDeviceSetup}
+                onResumeDevice={resumeDeviceSetup}
                 onEditDevice={setEditingDevice}
                 onDeviceAction={(device, action) => setDeviceAction({ device, action })}
                 onDeleteDevice={setDeletingDevice}
+                onShareDevice={setSharingDevice}
+                onLeaveDevice={handleLeaveSharedDevice}
                 firmwareUpdates={firmwareUpdates}
+                sharingInvitations={sharingInvitations}
+                onAcceptInvitation={handleAcceptSharingInvitation}
+                acceptingInvitationId={acceptingInvitationId}
               />
             )}
 
@@ -726,7 +842,9 @@ function App() {
               <SettingsPage
                 currentUser={currentUser}
                 selectedDevice={selectedDevice}
-                deviceOnline={deviceOnline}
+                deviceStatus={deviceStatus}
+                backendStatus={backendStatus}
+                connectionStatus={connectionStatus}
                 lastSuccessfulFetch={lastSuccessfulFetch}
               />
             )}
@@ -734,14 +852,20 @@ function App() {
           </AnimatePresence>
         </main>
       </div>
-      <AddDeviceModal
+      <DeviceOnboardingWizard
         open={addDeviceOpen}
-        onClose={() => setAddDeviceOpen(false)}
-        onCreate={handleCreateDevice}
-      />
-      <DeviceKeyModal
-        credentials={createdDeviceCredentials}
-        onDone={() => setCreatedDeviceCredentials(null)}
+        onClose={() => {
+          setAddDeviceOpen(false)
+          setResumeOnboardingDeviceId(null)
+        }}
+        onSessionCreated={handleOnboardingCreated}
+        liveUpdate={onboardingLiveUpdate}
+        resumeDeviceId={resumeOnboardingDeviceId}
+        existingDevices={devices}
+        onOpenDashboard={deviceId => {
+          selectDevice(deviceId)
+          setActivePage('dashboard')
+        }}
       />
       <EditDeviceModal
         key={editingDevice?.id || 'edit-closed'}
@@ -764,6 +888,11 @@ function App() {
         onClose={() => setDeletingDevice(null)}
         onDelete={handleDeleteDevice}
       />
+      <ShareMonitorModal
+        key={sharingDevice?.id || 'sharing-closed'}
+        device={sharingDevice}
+        onClose={() => setSharingDevice(null)}
+      />
       <AlertsCenter
         open={alertsOpen}
         onClose={() => setAlertsOpen(false)}
@@ -778,30 +907,12 @@ function App() {
         onSavePreference={handleSaveAlertPreference}
       />
     </div>
-    </RouteTransition>
-  )
-}
-
-function RouteTransition({ routeKey, children }) {
-  const reducedMotion = useReducedMotion()
-
-  return (
-    <AnimatePresence mode="wait" initial={false}>
-      <motion.div
-        className="route-frame"
-        key={routeKey}
-        initial={reducedMotion ? { opacity: 1 } : { opacity: 0, y: 8, filter: 'blur(5px)' }}
-        animate={{ opacity: 1, y: 0, filter: 'blur(0px)' }}
-        exit={reducedMotion ? { opacity: 1 } : { opacity: 0, y: -6, filter: 'blur(3px)' }}
-        transition={{ duration: reducedMotion ? 0 : 0.38, ease: [0.22, 1, 0.36, 1] }}
-      >
-        {children}
-      </motion.div>
-    </AnimatePresence>
+    </PageTransition>
   )
 }
 
 function LoginScreen({ onLogin, initialMode = 'login', onModeChange, onBack }) {
+  const reducedMotion = useReducedMotion()
   const [mode, setMode] = useState(initialMode)
   const [username, setUsername] = useState('')
   const [email, setEmail] = useState('')
@@ -846,7 +957,7 @@ function LoginScreen({ onLogin, initialMode = 'login', onModeChange, onBack }) {
       })
       onLogin(data)
     } catch (error) {
-      setFormError(error.message || 'Unable to connect to the backend.')
+      setFormError(getApiErrorMessage(error))
     } finally {
       setSubmitting(false)
     }
@@ -861,61 +972,100 @@ function LoginScreen({ onLogin, initialMode = 'login', onModeChange, onBack }) {
 
   return (
     <div className="login-page">
-      <div className="login-background-grid" aria-hidden="true" />
-      <div className="login-auth-orbit" aria-hidden="true"><i /><i /><i /></div>
+      <motion.div
+        className="login-background-grid"
+        aria-hidden="true"
+        initial={reducedMotion ? false : { opacity: 0 }}
+        animate={{ opacity: 1 }}
+        transition={{ duration: reducedMotion ? 0 : MOTION.duration.slow }}
+      />
+      <motion.div
+        className="login-auth-orbit"
+        aria-hidden="true"
+        initial={reducedMotion ? false : { opacity: 0, scale: 0.96 }}
+        animate={{ opacity: 1, scale: 1 }}
+        transition={{ duration: reducedMotion ? 0 : 1.1, ease: MOTION.ease }}
+      ><i /><i /><i /></motion.div>
 
       <main className="login-shell">
         <section className="login-hero">
-          <header className="login-brand">
+          <Reveal as="header" className="login-brand" direction="down" distance={14} blur={4} trigger="mount">
             <div className="brand-icon">SD</div>
             <div>
               <strong>Smart Dorm</strong>
               <span>Environmental intelligence</span>
             </div>
-          </header>
+          </Reveal>
 
-          <div className="login-hero-content">
-            <p className="login-eyebrow">PRIVATE ENVIRONMENTAL DATA</p>
-            <h1>Return to a room you understand.</h1>
-            <p className="login-hero-description">
+          <StaggerGroup className="login-hero-content" trigger="mount" delay={0.08} stagger={0.1}>
+            <StaggerItem as="p" className="login-eyebrow" direction="left" distance={18}>
+              PRIVATE ENVIRONMENTAL DATA
+            </StaggerItem>
+            <MaskedText
+              as="h1"
+              lines={['Return to a room', 'you understand.']}
+              trigger="mount"
+              delay={0.08}
+              ariaLabel="Return to a room you understand."
+            />
+            <StaggerItem as="p" className="login-hero-description" direction="up" distance={16}>
               Your live conditions, history, and device controls stay connected
               to one secure account.
-            </p>
-            <div className="login-device-visual" aria-hidden="true">
+            </StaggerItem>
+            <StaggerItem className="login-device-visual" direction="scale" blur={7} aria-hidden="true">
               <div className="login-device-screen">
                 <span>ROOM 214</span>
                 <strong>72.4°</strong>
                 <small>43% HUMIDITY</small>
               </div>
               <i />
-            </div>
-          </div>
+            </StaggerItem>
+          </StaggerGroup>
 
-          <div className="login-trust-line">
+          <Reveal className="login-trust-line" direction="up" distance={12} trigger="mount" delay={0.42}>
             <span><i />Encrypted session</span>
             <span>Account-scoped readings</span>
-          </div>
+          </Reveal>
         </section>
 
-        <section className="login-access">
+        <Reveal
+          as="section"
+          className="login-access"
+          direction="right"
+          distance={24}
+          trigger="mount"
+          delay={0.08}
+        >
           <button type="button" className="login-back-button" onClick={onBack}>
             <span aria-hidden="true">←</span> Overview
           </button>
 
-          <div className="login-form-card">
-            <div className="login-card-heading">
-              <p className="login-eyebrow">{registering ? 'BEGIN MONITORING' : 'DASHBOARD ACCESS'}</p>
-              <h2>{registering ? 'Create your space.' : 'Welcome back.'}</h2>
-              <p>
+          <Reveal className="login-form-card" direction="up" distance={22} trigger="mount" delay={0.14}>
+            <StaggerGroup className="login-card-heading" trigger="mount" stagger={0.07}>
+              <StaggerItem as="p" className="login-eyebrow" direction="left" distance={12}>
+                {registering ? 'BEGIN MONITORING' : 'DASHBOARD ACCESS'}
+              </StaggerItem>
+              <StaggerItem as="h2" direction="up" distance={14}>
+                {registering ? 'Create your space.' : 'Welcome back.'}
+              </StaggerItem>
+              <StaggerItem as="p" direction="fade" blur={5}>
                 {registering
                   ? 'Create a secure account for your monitor and its sensor history.'
                   : 'Sign in to continue to your environmental dashboard.'}
-              </p>
-            </div>
+              </StaggerItem>
+            </StaggerGroup>
 
-            <form onSubmit={handleSubmit}>
+            <StaggerGroup
+              as="form"
+              onSubmit={handleSubmit}
+              aria-busy={submitting}
+              aria-describedby={formError ? 'login-form-error' : undefined}
+              trigger="mount"
+              delay={0.16}
+              stagger={0.075}
+            >
               {registering && (
-                <label>
+                <StaggerItem as="label" direction="up" distance={12}>
                   <span>Username</span>
 
                   <div className="login-input-group">
@@ -925,12 +1075,16 @@ function LoginScreen({ onLogin, initialMode = 'login', onModeChange, onBack }) {
                       value={username}
                       onChange={event => setUsername(event.target.value)}
                       autoComplete="username"
+                      required
+                      minLength={2}
+                      maxLength={50}
+                      aria-invalid={Boolean(formError && registering && username.trim().length < 2)}
                     />
                   </div>
-                </label>
+                </StaggerItem>
               )}
 
-              <label>
+              <StaggerItem as="label" direction="up" distance={12}>
                 <span>Email address</span>
 
                 <div className="login-input-group">
@@ -940,35 +1094,65 @@ function LoginScreen({ onLogin, initialMode = 'login', onModeChange, onBack }) {
                     value={email}
                     onChange={event => setEmail(event.target.value)}
                     autoComplete="email"
+                    required
+                    maxLength={254}
                   />
                 </div>
-              </label>
+              </StaggerItem>
 
-              <label>
+              <StaggerItem as="label" direction="up" distance={12}>
                 <span>Password</span>
 
                 <div className="login-input-group">
                   <input
                     type={showPassword ? 'text' : 'password'}
+                    aria-label="Password"
                     placeholder="At least 8 characters"
                     value={password}
                     onChange={event => setPassword(event.target.value)}
                     autoComplete={registering ? 'new-password' : 'current-password'}
+                    required
+                    minLength={8}
+                    maxLength={72}
                   />
 
                   <button
                     type="button"
                     className="password-toggle"
                     onClick={() => setShowPassword(current => !current)}
+                    aria-pressed={showPassword}
+                    aria-label={showPassword ? 'Hide password' : 'Show password'}
                   >
                     {showPassword ? 'Hide' : 'Show'}
                   </button>
                 </div>
-              </label>
+              </StaggerItem>
 
-              {formError && <p className="form-error">{formError}</p>}
+              <AnimatePresence initial={false}>
+                {formError && (
+                  <motion.p
+                    className="form-error"
+                    id="login-form-error"
+                    role="alert"
+                    initial={reducedMotion ? false : { opacity: 0, y: -7, height: 0 }}
+                    animate={{ opacity: 1, y: 0, height: 'auto' }}
+                    exit={reducedMotion ? undefined : { opacity: 0, y: -5, height: 0 }}
+                    transition={{ duration: reducedMotion ? 0 : MOTION.duration.fast, ease: MOTION.ease }}
+                  >
+                    {formError}
+                  </motion.p>
+                )}
+              </AnimatePresence>
 
-              <button type="submit" className="login-submit" disabled={submitting}>
+              <StaggerItem
+                as="button"
+                type="submit"
+                className="login-submit"
+                disabled={submitting}
+                aria-busy={submitting}
+                direction="up"
+                distance={10}
+              >
                 <span>
                   {submitting
                     ? 'Connecting...'
@@ -977,20 +1161,20 @@ function LoginScreen({ onLogin, initialMode = 'login', onModeChange, onBack }) {
                       : 'Open dashboard'}
                 </span>
                 <span className="login-submit-arrow">→</span>
-              </button>
-            </form>
+              </StaggerItem>
+            </StaggerGroup>
 
-            <button type="button" className="logout-button" onClick={switchMode}>
+            <Reveal as="button" type="button" className="logout-button" onClick={switchMode} trigger="mount" delay={0.34} direction="fade" blur={3}>
               {registering
                 ? 'Already have an account? Sign in'
                 : 'New here? Create an account'}
-            </button>
+            </Reveal>
 
-            <p className="login-privacy-note">
+            <Reveal as="p" className="login-privacy-note" trigger="mount" delay={0.4} direction="fade" blur={3}>
               Passwords are hashed. Dashboard requests use authenticated JWT sessions.
-            </p>
-          </div>
-        </section>
+            </Reveal>
+          </Reveal>
+        </Reveal>
       </main>
     </div>
   )
@@ -1039,6 +1223,7 @@ function Sidebar({
             className={activePage === link.id ? 'nav-item active' : 'nav-item'}
             onClick={() => setActivePage(link.id)}
             title={collapsed ? link.label : undefined}
+            aria-current={activePage === link.id ? 'page' : undefined}
           >
             <span className="nav-icon">{link.icon}</span>
             <span>{link.label}</span>
@@ -1075,7 +1260,8 @@ function Topbar({
   backendStatus,
   onAddDevice,
   unreadAlertCount,
-  onOpenAlerts
+  onOpenAlerts,
+  alertsOpen
 }) {
   const hasSelectedDevice = Boolean(selectedDeviceId)
   const transport = getTransportStatus({
@@ -1100,6 +1286,8 @@ function Topbar({
           onClick={onOpenAlerts}
           aria-label={`${unreadAlertCount} unread alerts`}
           title="Open alerts"
+          aria-haspopup="dialog"
+          aria-expanded={alertsOpen}
         >
           <span aria-hidden="true">!</span>
           {unreadAlertCount > 0 && (
@@ -1118,6 +1306,7 @@ function Topbar({
         <select
           value={selectedDeviceId}
           onChange={event => setSelectedDeviceId(event.target.value)}
+          aria-label="Active monitor"
         >
           <option value="">Select a device</option>
           {devices.map(device => (
@@ -1156,10 +1345,23 @@ function DashboardPage({
   onAddDevice,
   pollingInterval
 }) {
+  const reducedMotion = useReducedMotion()
+  const [refreshing, setRefreshing] = useState(false)
+
+  const refreshDashboard = async () => {
+    if (refreshing) return
+    setRefreshing(true)
+    try {
+      await refresh()
+    } finally {
+      setRefreshing(false)
+    }
+  }
+
   if (!selectedDevice) {
     return (
       <PageContainer>
-        <section className="empty-device">
+        <Reveal as="section" className="empty-device" direction="scale" trigger="mount">
           <div>SD</div>
           <p className="eyebrow">NO DEVICES YET</p>
           <h1>Add your first monitor</h1>
@@ -1168,36 +1370,47 @@ function DashboardPage({
             <span aria-hidden="true">+</span>
             Add Monitor
           </button>
-        </section>
+        </Reveal>
       </PageContainer>
     )
   }
 
   return (
     <PageContainer>
-      <section className="page-heading dashboard-heading">
-        <div>
+      <StaggerGroup as="section" className="page-heading dashboard-heading" trigger="mount" stagger={0.09}>
+        <StaggerItem direction="left" distance={22}>
           <p className="eyebrow">LIVE ROOM / {selectedDevice.location || 'UNASSIGNED'}</p>
-          <h1>Good afternoon,<br />{currentUser?.username || 'User'}.</h1>
+          <h1>{greetingForDate()},<br />{currentUser?.username || 'User'}.</h1>
           <p>
             Your room at a glance, with the context behind every reading.
           </p>
-        </div>
+        </StaggerItem>
 
-        <button className="refresh-button" onClick={() => refresh()}>
-          <span>Refresh</span><i aria-hidden="true">↻</i>
-        </button>
-      </section>
+        <StaggerItem
+          as="button"
+          className="refresh-button"
+          onClick={refreshDashboard}
+          disabled={refreshing}
+          aria-busy={refreshing}
+          direction="right"
+          distance={18}
+        >
+          <span>{refreshing ? 'Refreshing' : 'Refresh'}</span>
+          <i aria-hidden="true">↻</i>
+        </StaggerItem>
+      </StaggerGroup>
 
       {error && (
         <div className="error-banner" role="alert">
           <span>{error}</span>
-          <button type="button" onClick={() => refresh()}>Retry</button>
+          <button type="button" onClick={refreshDashboard} disabled={refreshing}>
+            {refreshing ? 'Retrying…' : 'Retry'}
+          </button>
         </div>
       )}
       {!loading && !error && !latest && (
-        <div className="error-banner">
-          No readings yet — configure your ESP32 using the device key.
+        <div className="error-banner" role="status">
+          No sensor readings yet. Complete the guided monitor setup to connect it.
         </div>
       )}
       {selectedDevice.is_enabled === false && (
@@ -1206,7 +1419,7 @@ function DashboardPage({
         </div>
       )}
 
-      <section className="dashboard-hero stagger-card">
+      <Reveal as="section" className="dashboard-hero" direction="scale" distance={20} blur={7} trigger="mount" delay={0.08}>
         <div className="dashboard-score">
           <span className="dashboard-score__ring" style={{ '--score': `${studyScore * 3.6}deg` }}>
             <strong>{studyScore}</strong><small>/100</small>
@@ -1230,10 +1443,18 @@ function DashboardPage({
             <div><dt>Readings</dt><dd>{formatNumber(stats?.count)}</dd></div>
           </dl>
         </div>
-      </section>
+      </Reveal>
 
+      <AnimatePresence initial={false}>
       {alert && (
-        <section className={`condition-banner ${alert.type} stagger-card`}>
+        <motion.section
+          className={`condition-banner ${alert.type}`}
+          key={alert.type}
+          initial={reducedMotion ? false : { opacity: 0, y: -10, height: 0 }}
+          animate={{ opacity: 1, y: 0, height: 'auto' }}
+          exit={reducedMotion ? undefined : { opacity: 0, y: -8, height: 0 }}
+          transition={{ duration: reducedMotion ? 0 : MOTION.duration.route, ease: MOTION.ease }}
+        >
           <div>
             <span className="condition-icon">{alert.icon}</span>
 
@@ -1244,10 +1465,11 @@ function DashboardPage({
           </div>
 
           <span>Latest room assessment</span>
-        </section>
+        </motion.section>
       )}
+      </AnimatePresence>
 
-      <section className="metric-grid">
+      <StaggerGroup as="section" className="metric-grid" trigger="mount" delay={0.12} stagger={0.075}>
         <MetricCard
           label="Temperature"
           value={loading ? '—' : formatValue(latest?.temperature, '°F')}
@@ -1282,22 +1504,24 @@ function DashboardPage({
           icon="04"
           tone="noise"
         />
-      </section>
+      </StaggerGroup>
 
-      <section className="dashboard-story">
-        <Chart
-          title="Room temperature"
-          subtitle="The latest movement across your recorded history"
-          data={history}
-          dataKey="temperature"
-          stroke="#8eabff"
-          unit="°F"
-          featured
-        />
+      <StaggerGroup as="section" className="dashboard-story" trigger="mount" delay={0.14} stagger={0.1}>
+        <Suspense fallback={<ChartLoadingCard title="Room temperature" />}>
+          <SensorChart
+            title="Room temperature"
+            subtitle="The latest movement across your recorded history"
+            data={history}
+            dataKey="temperature"
+            stroke="#8eabff"
+            unit="°F"
+            featured
+          />
+        </Suspense>
         <RecommendationsCard recommendations={recommendations} />
-      </section>
+      </StaggerGroup>
 
-      <section className="detail-grid dashboard-detail-rail">
+      <StaggerGroup as="section" className="detail-grid dashboard-detail-rail" trigger="view" stagger={0.07}>
         <DetailCard
           label="Highest temperature"
           value={formatValue(highest?.highest_temperature, '°F')}
@@ -1315,7 +1539,7 @@ function DashboardPage({
           value={backendStatus === 'unavailable' ? 'Unavailable' : 'Connected'}
         />
         <DetailCard label="History window" value="24 hours" />
-      </section>
+      </StaggerGroup>
     </PageContainer>
   )
 }
@@ -1344,48 +1568,57 @@ function AnalyticsPage({ selectedDevice, history }) {
   if (!selectedDevice) {
     return (
       <PageContainer>
-        <section className="empty-device"><h1>No device selected</h1></section>
+        <Reveal as="section" className="empty-device" direction="scale" trigger="mount">
+          <h1>No device selected</h1>
+        </Reveal>
       </PageContainer>
     )
   }
 
   return (
     <PageContainer>
-      <section className="analytics-heading">
-        <div>
+      <StaggerGroup as="section" className="analytics-heading" trigger="mount" stagger={0.09}>
+        <StaggerItem direction="left" distance={22}>
           <p className="eyebrow">24-HOUR HISTORY</p>
           <h1>Read the room<br />over time.</h1>
-        </div>
-        <p>
+        </StaggerItem>
+        <StaggerItem as="p" direction="right" distance={20}>
           Explore one signal at a time to see how {selectedDevice.name} changes
           throughout the day.
-        </p>
-      </section>
+        </StaggerItem>
+      </StaggerGroup>
 
-      <nav className="metric-filter" aria-label="Select a sensor metric">
+      <StaggerGroup as="nav" className="metric-filter" aria-label="Select a sensor metric" trigger="mount" delay={0.1} stagger={0.055}>
         {Object.entries(metricConfig).map(([key, item], index) => (
-          <button
+          <StaggerItem
+            as="button"
             type="button"
             className={metric === key ? 'active' : ''}
             onClick={() => setMetric(key)}
             key={key}
+            aria-pressed={metric === key}
+            direction="up"
+            distance={12}
+            blur={3}
           >
             <span>{String(index + 1).padStart(2, '0')}</span>
             {item.label}
-          </button>
+          </StaggerItem>
         ))}
-      </nav>
+      </StaggerGroup>
 
-      <section className="analytics-focus">
-        <Chart
-          title={config.label}
-          subtitle={`Recorded by ${selectedDevice.name}`}
-          data={history}
-          dataKey={metric}
-          stroke={config.stroke}
-          unit={config.unit}
-          featured
-        />
+      <Reveal as="section" className="analytics-focus" direction="scale" distance={18} blur={6} trigger="mount" delay={0.16}>
+        <Suspense fallback={<ChartLoadingCard title={config.label} />}>
+          <SensorChart
+            title={config.label}
+            subtitle={`Recorded by ${selectedDevice.name}`}
+            data={history}
+            dataKey={metric}
+            stroke={config.stroke}
+            unit={config.unit}
+            featured
+          />
+        </Suspense>
         <aside className="analytics-inspector">
           <p>SELECTED SIGNAL</p>
           <strong>{formatValue(currentValue, config.unit)}</strong>
@@ -1399,18 +1632,23 @@ function AnalyticsPage({ selectedDevice, history }) {
             <div><dt>Samples</dt><dd>{readings.length}</dd></div>
           </dl>
         </aside>
-      </section>
+      </Reveal>
 
-      <section className="reading-stream">
-        <header><span>RECENT READING STREAM</span><span>Newest first</span></header>
+      <StaggerGroup as="section" className="reading-stream" stagger={0.055}>
+        <StaggerItem as="header" direction="left" distance={14}><span>RECENT READING STREAM</span><span>Newest first</span></StaggerItem>
         {history.slice(-5).reverse().map((item, index) => (
-          <div key={item.id ?? index}>
+          <StaggerItem key={item.id ?? index} direction="up" distance={12} blur={3}>
             <span>{String(index + 1).padStart(2, '0')}</span>
             <strong>{formatValue(item[metric], config.unit)}</strong>
             <small>{item.timestamp ? new Date(item.timestamp).toLocaleString() : `Reading ${item.id ?? '—'}`}</small>
-          </div>
+          </StaggerItem>
         ))}
-      </section>
+        {history.length === 0 && (
+          <StaggerItem as="p" className="reading-stream-empty" role="status" direction="fade">
+            No readings have arrived in this 24-hour window.
+          </StaggerItem>
+        )}
+      </StaggerGroup>
     </PageContainer>
   )
 }
@@ -1421,37 +1659,57 @@ function DevicesPage({
   setSelectedDeviceId,
   statusNow,
   onAddDevice,
+  onResumeDevice,
   onEditDevice,
   onDeviceAction,
   onDeleteDevice,
-  firmwareUpdates
+  onShareDevice,
+  onLeaveDevice,
+  firmwareUpdates,
+  sharingInvitations,
+  onAcceptInvitation,
+  acceptingInvitationId
 }) {
   return (
     <PageContainer>
-      <section className="devices-heading">
-        <div>
+      <Reveal direction="down" distance={16} trigger="mount">
+        <PendingSharingInvitations
+          invitations={sharingInvitations}
+          onAccept={onAcceptInvitation}
+          acceptingId={acceptingInvitationId}
+        />
+      </Reveal>
+      <StaggerGroup as="section" className="devices-heading" trigger="mount" stagger={0.09}>
+        <StaggerItem direction="left" distance={22}>
           <p className="eyebrow">HARDWARE LIBRARY</p>
           <h1>Your physical<br />connection.</h1>
           <p>Choose the monitor that supplies live readings to this workspace.</p>
-        </div>
-        <button className="devices-add-button" type="button" onClick={onAddDevice}>
+        </StaggerItem>
+        <StaggerItem as="button" className="devices-add-button" type="button" onClick={onAddDevice} direction="right" distance={18}>
           <span aria-hidden="true">+</span>
           Add Device
-        </button>
-      </section>
+        </StaggerItem>
+      </StaggerGroup>
 
-      <section className="devices-workbench">
+      <StaggerGroup as="section" className="devices-workbench" trigger="mount" delay={0.1} stagger={0.085}>
+        <AnimatePresence initial={false}>
         {devices.map((device, index) => {
           const deviceStatus = getDeviceStatus(device, statusNow)
           const selected = String(device.id) === String(selectedDeviceId)
+          const accessRole = device.access_role || 'owner'
 
           return (
-            <article
-              className={`device-card stagger-card ${
+            <StaggerItem
+              as="article"
+              className={`device-card ${
                 selected ? 'selected' : ''
               }`}
-              style={{ animationDelay: `${index * 100}ms` }}
               key={device.id}
+              direction={index % 2 === 0 ? 'left' : 'right'}
+              distance={24}
+              blur={6}
+              layout="position"
+              exit={{ opacity: 0, scale: 0.98, transition: { duration: MOTION.duration.fast } }}
             >
               <div className="device-card-visual" aria-hidden="true">
                 <div className="device-card-monitor">
@@ -1464,6 +1722,11 @@ function DevicesPage({
                   <span />
                   {deviceStatus.label}
                 </div>
+                {accessRole !== 'owner' && (
+                  <span className="device-shared-role">
+                    Shared · {accessRole}
+                  </span>
+                )}
                 <h3>{device.name}</h3>
                 <p>{device.location || 'No room assigned'}</p>
                 <dl>
@@ -1482,10 +1745,12 @@ function DevicesPage({
                   <div><dt>Dropped</dt><dd>{device.dropped_reading_count ?? 0}</dd></div>
                   <div><dt>Retry state</dt><dd>{device.retry_state || 'idle'}</dd></div>
                 </dl>
-                <FirmwareControls
-                  device={device}
-                  liveUpdate={firmwareUpdates[String(device.id)]}
-                />
+                {accessRole === 'owner' && (
+                  <FirmwareControls
+                    device={device}
+                    liveUpdate={firmwareUpdates[String(device.id)]}
+                  />
+                )}
               </div>
 
               <div className="device-card-actions">
@@ -1496,27 +1761,44 @@ function DevicesPage({
                   {selected ? <><i />Currently selected</> : <>Use this monitor <span>→</span></>}
                 </button>
                 <div className="device-management-actions">
-                  <button type="button" onClick={() => onEditDevice(device)}>Edit</button>
-                  <button type="button" onClick={() => onDeviceAction(device, 'rotate')}>Rotate key</button>
-                  <button
-                    type="button"
-                    onClick={() => onDeviceAction(
-                      device,
-                      device.is_enabled === false ? 'enable' : 'disable'
-                    )}
-                  >
-                    {device.is_enabled === false ? 'Enable' : 'Disable'}
-                  </button>
-                  <button className="danger" type="button" onClick={() => onDeleteDevice(device)}>Delete</button>
+                  {accessRole === 'owner' && !device.last_seen && (
+                    <button type="button" onClick={() => onResumeDevice(device.id)}>
+                      Finish setup
+                    </button>
+                  )}
+                  {['owner', 'manager'].includes(accessRole) && (
+                    <button type="button" onClick={() => onEditDevice(device)}>Edit</button>
+                  )}
+                  {accessRole === 'owner' ? (
+                    <>
+                      <button type="button" onClick={() => onShareDevice(device)}>Share</button>
+                      <button type="button" onClick={() => onDeviceAction(device, 'rotate')}>Reconfigure securely</button>
+                      <button
+                        type="button"
+                        onClick={() => onDeviceAction(
+                          device,
+                          device.is_enabled === false ? 'enable' : 'disable'
+                        )}
+                      >
+                        {device.is_enabled === false ? 'Enable' : 'Disable'}
+                      </button>
+                      <button className="danger" type="button" onClick={() => onDeleteDevice(device)}>Delete</button>
+                    </>
+                  ) : (
+                    <button className="danger" type="button" onClick={() => onLeaveDevice(device.id)}>
+                      Leave shared monitor
+                    </button>
+                  )}
                 </div>
               </div>
-            </article>
+            </StaggerItem>
           )
         })}
-      </section>
+        </AnimatePresence>
+      </StaggerGroup>
 
       {devices.length === 0 && (
-        <section className="device-empty-state">
+        <Reveal as="section" className="device-empty-state" direction="scale" trigger="mount">
           <span>SD</span>
           <div>
             <h2>No monitors connected.</h2>
@@ -1526,14 +1808,14 @@ function DevicesPage({
               Add Device
             </button>
           </div>
-        </section>
+        </Reveal>
       )}
 
-      <aside className="device-enrollment-note">
+      <Reveal as="aside" className="device-enrollment-note" direction="up" distance={18}>
         <span>CONNECTING NEW HARDWARE</span>
-        <p>A device key is shown once when a monitor is created. Add it to your ESP32 firmware before uploading.</p>
-        <strong>One-time secure key <i>✓</i></strong>
-      </aside>
+        <p>Use the guided Wi-Fi or USB setup. Permanent device credentials never enter your browser.</p>
+        <strong>Private one-time provisioning <i>✓</i></strong>
+      </Reveal>
     </PageContainer>
   )
 }
@@ -1541,28 +1823,87 @@ function DevicesPage({
 function SettingsPage({
   currentUser,
   selectedDevice,
-  deviceOnline,
+  deviceStatus,
+  backendStatus,
+  connectionStatus,
   lastSuccessfulFetch
 }) {
+  const backendReady = backendStatus === 'connected'
+  const backendUnavailable = backendStatus === 'unavailable'
+  const deviceReady = deviceStatus.state === 'online'
+  const hasDevice = Boolean(selectedDevice)
+  const liveTransport = connectionStatus === 'live'
+  const workspaceState = backendUnavailable
+    ? { className: 'degraded', label: 'Service connection interrupted' }
+    : !backendReady
+      ? { className: 'pending', label: 'Checking workspace services' }
+    : hasDevice && !deviceReady
+      ? { className: 'attention', label: 'Monitor needs attention' }
+      : { className: 'operational', label: 'Workspace operational' }
+
   const pipeline = [
-    ['ESP32 monitor', deviceOnline ? 'Transmitting' : 'Awaiting signal', deviceOnline],
-    ['FastAPI service', 'Authenticated', true],
-    ['PostgreSQL history', 'Persistent storage', true],
-    ['React workspace', 'Current session', true]
+    {
+      title: 'ESP32 monitor',
+      copy: hasDevice ? deviceStatus.label : 'No monitor selected',
+      state: deviceReady ? 'healthy' : hasDevice ? 'attention' : 'idle',
+      label: deviceReady ? 'Ready' : hasDevice ? deviceStatus.label : 'Idle'
+    },
+    {
+      title: 'FastAPI service',
+      copy: backendReady
+        ? 'Authenticated API connected'
+        : backendUnavailable
+          ? 'Connection unavailable'
+          : 'Checking connection',
+      state: backendReady ? 'healthy' : backendUnavailable ? 'error' : 'idle',
+      label: backendReady ? 'Ready' : backendUnavailable ? 'Offline' : 'Checking'
+    },
+    {
+      title: 'PostgreSQL history',
+      copy: backendReady && lastSuccessfulFetch
+        ? `Last verified ${formatTime(lastSuccessfulFetch)}`
+        : 'Awaiting a verified query',
+      state: backendReady && lastSuccessfulFetch ? 'healthy' : 'idle',
+      label: backendReady && lastSuccessfulFetch ? 'Ready' : 'Pending'
+    },
+    {
+      title: 'Live transport',
+      copy: liveTransport
+        ? 'WebSocket live'
+        : backendReady
+          ? 'HTTP polling fallback'
+          : 'Waiting for backend',
+      state: liveTransport
+        ? 'healthy'
+        : backendReady
+          ? 'attention'
+          : backendUnavailable
+            ? 'error'
+            : 'idle',
+      label: liveTransport
+        ? 'Live'
+        : backendReady
+          ? 'Fallback'
+          : backendUnavailable
+            ? 'Offline'
+            : 'Checking'
+    }
   ]
 
   return (
     <PageContainer>
-      <section className="settings-heading">
-        <div>
+      <StaggerGroup as="section" className="settings-heading" trigger="mount" stagger={0.09}>
+        <StaggerItem direction="left" distance={22}>
           <p className="eyebrow">WORKSPACE SETTINGS</p>
           <h1>Account and<br />system health.</h1>
-        </div>
-        <span className="settings-health"><i />Services operational</span>
-      </section>
+        </StaggerItem>
+        <StaggerItem as="span" className={`settings-health ${workspaceState.className}`} direction="right" distance={18}>
+          <i />{workspaceState.label}
+        </StaggerItem>
+      </StaggerGroup>
 
-      <section className="settings-layout">
-        <article className="settings-account">
+      <StaggerGroup as="section" className="settings-layout" trigger="mount" delay={0.1} stagger={0.1}>
+        <StaggerItem as="article" className="settings-account" direction="left" distance={24} blur={6}>
           <p className="eyebrow">SIGNED-IN ACCOUNT</p>
           <div className="settings-avatar">{getInitials(currentUser?.username)}</div>
           <h2>{currentUser?.username || 'User'}</h2>
@@ -1573,26 +1914,35 @@ function SettingsPage({
             <div><dt>Active device</dt><dd>{selectedDevice?.name || 'None selected'}</dd></div>
             <div><dt>Last sync</dt><dd>{formatTime(lastSuccessfulFetch)}</dd></div>
           </dl>
-        </article>
+        </StaggerItem>
 
-        <div className="settings-pipeline">
+        <StaggerItem className="settings-pipeline" direction="right" distance={24} blur={6}>
           <header><span>SYSTEM PATH</span><span>Live diagnostics</span></header>
-          {pipeline.map(([title, copy, healthy], index) => (
-            <article key={title}>
+          <StaggerGroup className="settings-pipeline__stages" stagger={0.065}>
+            {pipeline.map((item, index) => (
+            <StaggerItem as="article" key={item.title} direction="right" distance={12} blur={3}>
               <span>{String(index + 1).padStart(2, '0')}</span>
-              <i className={healthy ? 'healthy' : ''} />
-              <div><strong>{title}</strong><small>{copy}</small></div>
-              <em>{healthy ? 'Ready' : 'Offline'}</em>
-            </article>
-          ))}
-        </div>
-      </section>
+              <i className={item.state} />
+              <div><strong>{item.title}</strong><small>{item.copy}</small></div>
+              <em>{item.label}</em>
+            </StaggerItem>
+            ))}
+          </StaggerGroup>
+        </StaggerItem>
+      </StaggerGroup>
 
-      <section className="settings-security">
-        <div><span>AUTHENTICATION</span><strong>Hashed passwords + JWT</strong></div>
-        <div><span>DEVICE ACCESS</span><strong>Per-device API key</strong></div>
-        <div><span>TRANSPORT</span><strong>HTTP / JSON on local network</strong></div>
-      </section>
+      <StaggerGroup as="section" className="settings-security" stagger={0.075}>
+        <StaggerItem direction="up" distance={14}><span>AUTHENTICATION</span><strong>Hashed passwords + JWT</strong></StaggerItem>
+        <StaggerItem direction="up" distance={14}><span>DEVICE ACCESS</span><strong>Per-device API key</strong></StaggerItem>
+        <StaggerItem direction="up" distance={14}>
+          <span>TRANSPORT</span>
+          <strong>
+            {window.location.protocol === 'https:'
+              ? 'HTTPS + secure WebSocket'
+              : 'Local HTTP development transport'}
+          </strong>
+        </StaggerItem>
+      </StaggerGroup>
     </PageContainer>
   )
 }
@@ -1605,7 +1955,7 @@ function MetricCard({ label, value, detail, icon, tone }) {
   const pending = value === '—'
 
   return (
-    <article className={`metric-card stagger-card ${pending ? 'is-loading' : ''}`} aria-busy={pending}>
+    <StaggerItem as="article" className={`metric-card ${pending ? 'is-loading' : ''}`} aria-busy={pending} direction="scale" blur={5}>
       <div className={`metric-icon ${tone}`}>{icon}</div>
 
       <div>
@@ -1613,13 +1963,13 @@ function MetricCard({ label, value, detail, icon, tone }) {
         <strong>{pending ? <i className="skeleton-line" /> : value}</strong>
         <p>{detail}</p>
       </div>
-    </article>
+    </StaggerItem>
   )
 }
 
 function RecommendationsCard({ recommendations }) {
   return (
-    <article className="panel-card stagger-card">
+    <StaggerItem as="article" className="panel-card" direction="right" distance={20}>
       <div className="panel-heading">
         <div>
           <p className="eyebrow">SMART INSIGHTS</p>
@@ -1627,97 +1977,42 @@ function RecommendationsCard({ recommendations }) {
         </div>
       </div>
 
-      <div className="recommendation-list">
+      <StaggerGroup className="recommendation-list" stagger={0.065}>
         {recommendations.map(recommendation => (
-          <div className="recommendation-item" key={recommendation.title}>
+          <StaggerItem className="recommendation-item" key={recommendation.title} direction="right" distance={12} blur={3}>
             <span>{recommendation.icon}</span>
 
             <div>
               <strong>{recommendation.title}</strong>
               <p>{recommendation.message}</p>
             </div>
-          </div>
+          </StaggerItem>
         ))}
-      </div>
-    </article>
+      </StaggerGroup>
+    </StaggerItem>
   )
 }
 
-function Chart({ title, subtitle, data, dataKey, stroke, unit, featured = false }) {
-  const recentData = Array.isArray(data) ? data.slice(-30) : []
-
+function ChartLoadingCard({ title }) {
   return (
-    <article className={`chart-card stagger-card ${featured ? 'is-featured' : ''}`}>
+    <StaggerItem as="article" className="chart-card is-featured" aria-busy="true" direction="left" distance={20}>
       <div className="chart-heading">
         <div>
           <h3>{title}</h3>
-          <p>{subtitle}</p>
+          <p>Loading chart module…</p>
         </div>
-
-        <span>Last {recentData.length} readings</span>
       </div>
-
-      <div className="chart-container">
-        <ResponsiveContainer
-          width="100%"
-          height="100%"
-          minWidth={1}
-          minHeight={1}
-          initialDimension={{ width: 800, height: featured ? 390 : 320 }}
-        >
-          <LineChart data={recentData}>
-            <CartesianGrid
-              strokeDasharray="4 4"
-              vertical={false}
-              stroke="rgba(148, 163, 184, 0.14)"
-            />
-
-            <XAxis
-              dataKey="id"
-              tick={{ fill: '#687890', fontSize: 11 }}
-              axisLine={false}
-              tickLine={false}
-            />
-
-            <YAxis
-              tick={{ fill: '#687890', fontSize: 11 }}
-              axisLine={false}
-              tickLine={false}
-              width={45}
-            />
-
-            <Tooltip
-              contentStyle={{
-                background: '#11151b',
-                border: '1px solid rgba(255,255,255,.14)',
-                borderRadius: '10px',
-                color: '#f8fafc'
-              }}
-              formatter={value => [`${value}${unit}`, title]}
-            />
-
-            <Line
-              type="monotone"
-              dataKey={dataKey}
-              stroke={stroke}
-              strokeWidth={3}
-              dot={false}
-              activeDot={{ r: 5 }}
-              animationDuration={900}
-            />
-          </LineChart>
-        </ResponsiveContainer>
-      </div>
-    </article>
+      <div className="chart-loading" aria-hidden="true"><i /></div>
+    </StaggerItem>
   )
 }
 
 function DetailCard({ label, value }) {
   return (
-    <article className="detail-card stagger-card">
+    <StaggerItem as="article" className="detail-card" direction="up" distance={14} blur={4}>
       <span>{label}</span>
       <strong>{value}</strong>
-    </article>
+    </StaggerItem>
   )
 }
 
@@ -1837,17 +2132,6 @@ function getInitials(name) {
     .slice(0, 2)
     .map(part => part[0]?.toUpperCase())
     .join('') || 'U'
-}
-
-function getDeviceStatus(device, now = Date.now()) {
-  if (!device) return { state: 'neutral', label: 'No device selected' }
-  if (device.is_enabled === false) return { state: 'disabled', label: 'Disabled' }
-  if (!device.last_seen) return { state: 'never', label: 'Never connected' }
-  const lastSeen = new Date(device.last_seen).getTime()
-  if (!Number.isFinite(lastSeen)) return { state: 'never', label: 'Never connected' }
-  return now - lastSeen < 30000
-    ? { state: 'online', label: 'Online' }
-    : { state: 'offline', label: 'Offline' }
 }
 
 function getTransportStatus({

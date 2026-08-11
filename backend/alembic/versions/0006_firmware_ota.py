@@ -3,9 +3,9 @@
 Revision ID: 0006_firmware_ota
 Revises: 0005_alerts
 """
-from alembic import op
 import sqlalchemy as sa
 
+from alembic import op
 
 revision = "0006_firmware_ota"
 down_revision = "0005_alerts"

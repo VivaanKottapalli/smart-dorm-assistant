@@ -9,15 +9,17 @@ The firmware uses the repository's existing hardware configuration:
 - Adafruit GFX / SSD1306 and DHT libraries
 
 `FirmwareConfig.h` is the single source of truth for pins, timing, units,
-thresholds, task stacks, and firmware version. Credentials remain in the
-ignored `secrets.h`; copy `secrets.example.h` when setting up a new checkout.
+thresholds, task stacks, firmware version, and transport trust. Runtime
+credentials are provisioned through the setup portal and stored in NVS.
+The ignored `secrets.h` remains a backwards-compatible first-boot migration
+source; copy `secrets.example.h` for a clean portal-first build.
 
 ## Task and state architecture
 
 | Task | Responsibility | Shared-state fields written |
 | --- | --- | --- |
 | `sensorTask` | Validate and smooth DHT readings, calculate score and sensor alerts | readings, validity, score, limiting factor, sensor alert bits |
-| `networkTask` | Maintain Wi-Fi with exponential reconnect backoff | Wi-Fi state, RSSI, IP, reconnect count, offline alert |
+| `provisioningTask` | Own setup AP/portal, verified credential activation, and Wi-Fi reconnects | setup state, Wi-Fi state, RSSI, IP, reconnect count, offline alert |
 | `telemetryTask` | Persist and upload readings oldest-first with bounded retry | HTTP status, queue health, last successful upload, failure count |
 | `otaTask` | Poll approved releases, verify, install, and report OTA state | OTA state/progress and the highest-priority backend alert |
 | `displayTask` | Copy state, consume button events, render buffered OLED pages | none |
@@ -49,7 +51,7 @@ alert interruptions lock rotation.
 |   | SMART        | |
 |   |     DORM     | |
 |   +--------------+ |
-|v2.0.0   ... [=== ] |
+|v2.1.0   ... [=== ] |
 +--------------------+
 ```
 
@@ -116,7 +118,7 @@ dismisses the local view; it does not acknowledge the backend alert.
 
 ### Setup
 
-The renderer supports these provisioning states:
+The provisioning state machine and renderer use these states:
 
 - `UNCONFIGURED`: Starting setup
 - `SETUP_AP_ACTIVE`: AP name and `192.168.4.1`
@@ -125,9 +127,44 @@ The renderer supports these provisioning states:
 - `CONFIGURED`: Setup complete
 - `CONNECTION_ERROR`: Recoverable setup failure
 
-The prior provisioning implementation described in the task prompt is not
-present in this checkout. The screen/state contract is ready for it, but this
-change does not claim to provide a captive portal or NVS credential storage.
+On an unconfigured device, firmware starts a WPA2 setup AP named
+`SmartDorm-<chip suffix>`. A random per-boot AP password appears on the OLED.
+Connect to that AP and open `http://192.168.4.1`; wildcard DNS also redirects
+ordinary captive-portal probes to the local form. First create the monitor with
+**Add Monitor** in the dashboard. The form can scan visible networks or accept
+a hidden SSID and asks only for:
+
+- the dorm Wi-Fi SSID;
+- its password; and
+- the temporary dashboard setup code.
+
+The API origin is deployment configuration compiled into the image, not a
+per-user field. Plain HTTP is accepted only for localhost and RFC1918
+addresses when `ALLOW_INSECURE_LOCAL_API` is enabled. Production requires
+HTTPS plus `SERVER_ROOT_CA_PEM`; certificate validation is never silently
+disabled.
+
+Submitted Wi-Fi and temporary setup values remain in RAM while the ESP32
+connects. The ESP32 exchanges the one-use code directly with FastAPI, receives
+the permanent device key exactly once, and promotes it to the active NVS slot.
+The browser, captive portal status API, QR code, and Web Serial channel never
+receive that permanent key. The versioned record includes its size, revision,
+device identity, and CRC32. Active/pending slots recover safely if power fails
+during promotion. Passwords, setup codes, and raw device keys are omitted or
+redacted from logs.
+
+During setup the access point remains available long enough for the captive
+page to poll safe `connecting`, `verifying`, and `configured` states. The
+dashboard independently follows owner-authorized WebSocket events and a
+three-second HTTP polling fallback. The AP stops after authenticated
+configuration is safely stored.
+
+Wi-Fi reconnects use exponential backoff with jitter. After three consecutive
+connection failures the setup portal becomes available without deleting the
+last verified configuration. The portal times out after ten minutes and
+returns to that stored configuration. Activating a different verified device
+identity resets the local telemetry queue so readings cannot cross device or
+account boundaries.
 
 ## Navigation
 
@@ -140,8 +177,9 @@ Configure buttons in `FirmwareConfig.h`:
   - Short press: next page.
   - Long press (1.2 s): open the Quick Actions menu.
   - In the menu, short press changes selection and long press selects.
-  - Deliberate 9 s hold publishes the factory-reset event for a provisioning
-    service to handle.
+  - The Reconfigure action opens the setup AP without erasing the verified
+    fallback configuration.
+  - A deliberate 9 s hold erases provisioned credentials and restarts setup.
 - Multiple buttons: set `NEXT_BUTTON_PIN`, `PREVIOUS_BUTTON_PIN`, and
   `ACTION_BUTTON_PIN` as available.
 
@@ -192,8 +230,15 @@ when the queue is empty. Otherwise it is persisted and the queue drains
 oldest-first, at most four records per cycle. Retryable transport errors,
 timeouts, 408, 425, 429, and 5xx responses use exponential backoff with jitter.
 Permanent validation failures are discarded with the dropped counter updated.
-Authentication failures pause draining for five minutes, preventing aggressive
-retries until credentials can be corrected.
+An HTTP `401` means the stored device identity has been revoked (for example,
+the owner deleted the device or rotated its API key). The firmware clears that
+identity and its old telemetry queue, starts the setup access point, and keeps
+the OLED on the setup screen. An HTTP `403` disabled-device response remains a
+non-destructive five-minute authentication pause, so re-enabling the device
+restores service without reprovisioning or aggressive retries.
+Unassigned monitors do not buffer readings; offline buffering begins only after
+a verified device identity exists, preventing pre-ownership data from crossing
+into the next account that provisions the hardware.
 
 The Device OLED page exposes queue depth, oldest known buffered age, durable
 dropped count, last successful upload age, and current retry state.
@@ -213,11 +258,19 @@ allows failure/reboot/success reporting after reconnect. On builds where the
 ESP32 Arduino core enables bootloader rollback, the new image is marked valid
 after a healthy boot; otherwise serial reflashing remains the recovery path.
 
-Production firmware must use HTTPS and configure `OTA_ROOT_CA_PEM`.
-`ALLOW_INSECURE_LOCAL_OTA` exists only for development and permits plain HTTP
+Production firmware must use HTTPS and configure `SERVER_ROOT_CA_PEM`.
+`ALLOW_INSECURE_LOCAL_API` exists only for development and permits plain HTTP
 solely to localhost/RFC1918 addresses. It must be disabled for deployment.
 SHA-256 detects corruption and binds the file to the trusted backend metadata;
 signed-image verification remains a recommended future hardening step.
+
+The device accepts only valid semantic versions, refuses downgrades and
+same-version installs, honors a release's minimum-current-version constraint,
+and rejects malformed checksums. Backend progress updates are monotonic.
+Failures during verification or installation abort the candidate and preserve
+the running partition. The code isolates manifest verification so a future
+signature check can be added without changing the OTA state machine; this
+release does not claim signed images.
 
 The custom 4 MB partition table provides two `0x1D0000` (1,900,544-byte) app
 slots, a 256 KiB LittleFS partition, NVS, OTA metadata, and a crash-dump
@@ -251,9 +304,17 @@ for a custom table; the CSV slot size is the authoritative OTA limit.
 - Confirm SSD1306 address `0x3C`, 128 x 64 geometry, SDA 21, and SCL 22.
 - Confirm DHT11 data on GPIO 4 and validate displayed temperature units.
 - Wire/configure buttons, then test debounce, short press, long press, and the
-  9-second reset event.
-- Exercise each provisioning state once the missing provisioning service is
-  restored or implemented.
+  9-second credential reset.
+- Complete portal-first provisioning on a phone and laptop, including captive
+  portal redirect, network scan, hidden SSID, invalid input, wrong Wi-Fi
+  password, expired/regenerated/cancelled setup code, successful exchange,
+  first reading, cancel, and portal timeout.
+- Complete Web Serial provisioning in Chrome and Edge, including permission
+  denial, wrong port, malformed message, disconnect/reconnect, and success.
+- Cut power during NVS configuration promotion and confirm the last active or
+  pending verified slot recovers without exposing credentials.
+- Provision a different device identity and confirm buffered readings from the
+  prior device are cleared rather than uploaded under the new owner.
 - Confirm display responsiveness during Wi-Fi loss and recovery.
 - Disconnect Wi-Fi for multiple reading intervals, reboot while offline, then
   reconnect and verify oldest-first upload with no duplicate database rows.

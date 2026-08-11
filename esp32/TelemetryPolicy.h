@@ -8,6 +8,7 @@ namespace TelemetryPolicy {
 enum class UploadDisposition : uint8_t {
   SUCCESS,
   RETRYABLE,
+  CREDENTIALS_REVOKED,
   AUTHENTICATION_PAUSE,
   REJECTED,
 };

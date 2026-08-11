@@ -17,13 +17,21 @@ enum class ScreenId : uint8_t {
   OTA,
 };
 
+enum class UiAction : uint8_t {
+  NONE,
+  START_RECONFIGURATION,
+  CANCEL_RECONFIGURATION,
+  FACTORY_RESET,
+};
+
 class DisplayUi {
  public:
   explicit DisplayUi(Adafruit_SSD1306& display);
 
   bool begin();
   void tick(const DeviceSnapshot& snapshot, uint32_t nowMs);
-  void handleButton(const ButtonEvent& event, const DeviceSnapshot& snapshot);
+  UiAction handleButton(const ButtonEvent& event,
+                        const DeviceSnapshot& snapshot);
 
  private:
   using Renderer = void (DisplayUi::*)(const DeviceSnapshot&, uint32_t);
@@ -68,6 +76,7 @@ class DisplayUi {
   uint32_t manualPauseUntilMs_ = 0;
   uint32_t alertInterruptUntilMs_ = 0;
   uint32_t lastAlertInterruptAtMs_ = 0;
+  uint32_t provisioningConfiguredAtMs_ = 0;
   uint32_t lastRenderedAtMs_ = 0;
   uint16_t previousAlerts_ = ALERT_NONE;
   uint8_t menuSelection_ = 0;

@@ -1,5 +1,6 @@
 import { motion } from 'framer-motion'
 import { Container } from './Primitives'
+import { MaskedText } from '../../motion/MotionPrimitives'
 
 const observations = [
   ['07:00', 'Light begins rising', 'Morning'],
@@ -22,14 +23,11 @@ export default function AnalyticsStorySection() {
             >
               HISTORY, WITH CONTEXT
             </motion.p>
-            <motion.h2
-              initial={{ clipPath: 'inset(0 100% 0 0)' }}
-              whileInView={{ clipPath: 'inset(0 0% 0 0)' }}
-              viewport={{ once: true, amount: 0.5 }}
-              transition={{ duration: 1, ease: [0.16, 1, 0.3, 1] }}
-            >
-              See the day take shape.
-            </motion.h2>
+            <MaskedText
+              as="h2"
+              lines="See the day take shape."
+              amount={0.08}
+            />
           </div>
           <motion.p
             initial={{ opacity: 0, filter: 'blur(8px)' }}

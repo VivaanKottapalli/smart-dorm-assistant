@@ -5,7 +5,7 @@
 namespace FirmwareConfig {
 
 // Single source of truth reported to telemetry and used by OTA comparison.
-inline constexpr char VERSION[] = "2.1.0";
+inline constexpr char VERSION[] = "2.1.4";
 inline constexpr char DEVICE_NAME[] = "Smart Dorm";
 inline constexpr char HARDWARE_MODEL[] = "esp32-generic";
 
@@ -26,7 +26,9 @@ inline constexpr int8_t PREVIOUS_BUTTON_PIN = -1;
 inline constexpr bool BUTTON_ACTIVE_LOW = true;
 
 inline constexpr uint32_t SENSOR_INTERVAL_MS = 2000;
-inline constexpr uint32_t UPLOAD_INTERVAL_MS = 5000;
+// Stay below the API server's five-second keep-alive timeout so telemetry can
+// reuse one TCP connection instead of exhausting the ESP32's small TCP pool.
+inline constexpr uint32_t UPLOAD_INTERVAL_MS = 4000;
 inline constexpr uint32_t OLED_REFRESH_INTERVAL_MS = 200;
 inline constexpr uint32_t HTTP_TIMEOUT_MS = 5000;
 inline constexpr uint8_t MAX_UPLOAD_ATTEMPTS = 3;
@@ -37,6 +39,17 @@ inline constexpr uint32_t RETRY_MAX_BACKOFF_MS = 5UL * 60UL * 1000UL;
 inline constexpr uint32_t AUTHENTICATION_RECHECK_MS = 5UL * 60UL * 1000UL;
 inline constexpr uint32_t WIFI_INITIAL_BACKOFF_MS = 1000;
 inline constexpr uint32_t WIFI_MAX_BACKOFF_MS = 30000;
+inline constexpr uint32_t WIFI_CONNECT_TIMEOUT_MS = 20000;
+inline constexpr uint32_t PROVISIONING_PORTAL_TIMEOUT_MS =
+    10UL * 60UL * 1000UL;
+// A configured monitor may expose its recovery portal after repeated Wi-Fi
+// misses, but it must keep retrying the saved network instead of waiting for
+// the full onboarding timeout.
+inline constexpr uint32_t CONFIGURED_PORTAL_RETRY_MS = 30UL * 1000UL;
+inline constexpr uint32_t PROVISIONING_APPLY_DELAY_MS = 500;
+inline constexpr uint8_t PROVISIONING_VERIFY_MAX_ATTEMPTS = 3;
+inline constexpr uint32_t PROVISIONING_TASK_STACK = 10240;
+inline constexpr uint16_t PROVISIONING_DNS_PORT = 53;
 inline constexpr char NTP_SERVER_PRIMARY[] = "pool.ntp.org";
 inline constexpr char NTP_SERVER_SECONDARY[] = "time.nist.gov";
 inline constexpr uint32_t OTA_INITIAL_DELAY_MS = 30000;
@@ -45,10 +58,11 @@ inline constexpr uint32_t OTA_NETWORK_TIMEOUT_MS = 12000;
 inline constexpr uint32_t OTA_MAX_FIRMWARE_BYTES = 1900000;
 inline constexpr uint32_t OTA_MIN_FREE_HEAP_BYTES = 60000;
 inline constexpr int32_t OTA_MIN_WIFI_RSSI = -85;
-inline constexpr bool ALLOW_INSECURE_LOCAL_OTA = true;
-// Set this to the PEM root CA used by the deployed API. HTTPS OTA refuses to
-// start while this is empty; it never silently disables certificate checks.
-inline constexpr char OTA_ROOT_CA_PEM[] = "";
+inline constexpr bool ALLOW_INSECURE_LOCAL_API = true;
+// Set this to the PEM root CA used by the deployed API. HTTPS telemetry,
+// provisioning verification, and OTA refuse to start while this is empty;
+// certificate verification is never silently disabled.
+inline constexpr char SERVER_ROOT_CA_PEM[] = "";
 
 inline constexpr uint32_t AUTO_ROTATE_INTERVAL_MS = 8000;
 inline constexpr uint32_t MANUAL_ROTATION_PAUSE_MS = 20000;
@@ -72,7 +86,6 @@ inline constexpr bool DEBUG_STACK_WATERMARKS = true;
 inline constexpr uint32_t STACK_REPORT_INTERVAL_MS = 30000;
 
 inline constexpr uint32_t SENSOR_TASK_STACK = 3072;
-inline constexpr uint32_t NETWORK_TASK_STACK = 4096;
 inline constexpr uint32_t TELEMETRY_TASK_STACK = 6144;
 inline constexpr uint32_t DISPLAY_TASK_STACK = 4096;
 inline constexpr uint32_t BUTTON_TASK_STACK = 2048;

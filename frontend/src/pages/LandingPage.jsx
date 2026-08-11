@@ -1,5 +1,4 @@
 import { lazy, Suspense, useRef } from 'react'
-import { MotionConfig } from 'framer-motion'
 import Footer from '../components/landing/Footer'
 import HeroSection from '../components/landing/HeroSection'
 import ImpactSection from '../components/landing/ImpactSection'
@@ -23,10 +22,12 @@ export default function LandingPage({ authenticated = false }) {
   useLandingMotionSystem(root)
 
   return (
-    <MotionConfig reducedMotion="user">
       <div className="landing-page" ref={root}>
+        <a className="sd-skip-link" href="#landing-main">
+          Skip to main content
+        </a>
         <Navbar authenticated={authenticated} />
-        <main>
+        <main id="landing-main" tabIndex="-1">
           <HeroSection authenticated={authenticated} />
           <ImpactSection />
           <Suspense fallback={<SectionLoader />}>
@@ -50,7 +51,6 @@ export default function LandingPage({ authenticated = false }) {
         </main>
         <Footer />
       </div>
-    </MotionConfig>
   )
 }
 

@@ -19,6 +19,8 @@ int main() {
   using TelemetryPolicy::UploadDisposition;
   assert(TelemetryPolicy::classifyHttpStatus(201) == UploadDisposition::SUCCESS);
   assert(TelemetryPolicy::classifyHttpStatus(401) ==
+         UploadDisposition::CREDENTIALS_REVOKED);
+  assert(TelemetryPolicy::classifyHttpStatus(403) ==
          UploadDisposition::AUTHENTICATION_PAUSE);
   assert(TelemetryPolicy::classifyHttpStatus(503) ==
          UploadDisposition::RETRYABLE);

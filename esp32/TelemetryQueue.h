@@ -2,6 +2,8 @@
 
 #include <Arduino.h>
 #include <Preferences.h>
+#include <freertos/FreeRTOS.h>
+#include <freertos/semphr.h>
 
 #include <vector>
 
@@ -42,10 +44,11 @@ class TelemetryQueue {
   bool peek(TelemetryRecord& record);
   bool acknowledge(uint64_t sequence);
   bool discard(uint64_t sequence);
-  void noteDrop() { recordDrops(1); }
+  void noteDrop();
   bool incrementRetry(uint64_t sequence);
   size_t size();
-  uint64_t droppedCount() const { return droppedCount_; }
+  uint64_t droppedCount() const;
+  bool resetForNewDevice();
   uint32_t oldestAgeSeconds(uint32_t nowUptimeMs, uint64_t nowEpochSeconds,
                             bool timeTrusted);
   bool oldestTrustedTimestamp(uint64_t& epochSeconds);
@@ -61,6 +64,9 @@ class TelemetryQueue {
 
   bool recoverFiles();
   std::vector<TelemetryRecord> loadValid(size_t* corruptCount = nullptr);
+  std::vector<TelemetryRecord> loadValidFrom(
+      const char* path, size_t* corruptCount = nullptr,
+      bool* complete = nullptr);
   bool compact(const std::vector<TelemetryRecord>& records);
   bool append(const TelemetryRecord& record);
   bool valid(const TelemetryRecord& record) const;
@@ -75,4 +81,5 @@ class TelemetryQueue {
   uint64_t sequenceLimit_ = 1;
   uint64_t droppedCount_ = 0;
   bool ready_ = false;
+  mutable SemaphoreHandle_t mutex_ = nullptr;
 };

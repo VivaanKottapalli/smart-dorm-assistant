@@ -1,8 +1,8 @@
-from datetime import datetime
 import logging
+from datetime import datetime
 from typing import Literal
 
-from fastapi import APIRouter, Depends, Header, Query, status
+from fastapi import APIRouter, Depends, Header, Query, Response, status
 from pydantic import ValidationError
 from sqlalchemy.orm import Session
 
@@ -10,6 +10,7 @@ from app.dependencies import get_current_user, get_db
 from app.exceptions import AppError
 from app.models import User
 from app.schemas import (
+    DeviceConfigurationStatus,
     IngestAccepted,
     ReadingStats,
     ReadingSummary,
@@ -33,9 +34,31 @@ from app.services.websockets import (
 )
 from app.utils.datetime import utc_now
 
-
 router = APIRouter(tags=["Readings"])
 logger = logging.getLogger("smart_dorm.ingestion")
+
+
+@router.get(
+    "/api/device/config",
+    response_model=DeviceConfigurationStatus,
+)
+def verify_device_configuration(
+    response: Response,
+    x_device_api_key: str | None = Header(default=None, alias="X-Device-API-Key"),
+    x_device_key: str | None = Header(default=None, alias="X-Device-Key"),
+    db: Session = Depends(get_db),
+):
+    """Verify a provisioned credential without creating a sensor reading."""
+    device = authenticate_device(db, x_device_api_key or x_device_key)
+    response.headers["Cache-Control"] = "no-store"
+    return {
+        "device_id": device.id,
+        "device_name": device.name,
+        "hardware_model": device.hardware_model,
+        "expected_reporting_interval_seconds": (
+            device.expected_reporting_interval_seconds
+        ),
+    }
 
 
 @router.post("/ingest", response_model=IngestAccepted, status_code=status.HTTP_201_CREATED)
@@ -77,6 +100,23 @@ async def ingest(
                 device.id,
                 online_status_message(device),
             )
+            if result.onboarding_connected:
+                from app.services.onboarding import onboarding_event
+
+                await connection_manager.broadcast_device_status(
+                    device.id,
+                    onboarding_event(
+                        device.onboarding_session,
+                        "onboarding.first_reading_received",
+                    ),
+                )
+                await connection_manager.broadcast_device_status(
+                    device.id,
+                    onboarding_event(
+                        device.onboarding_session,
+                        "onboarding.connected",
+                    ),
+                )
             if alert_events:
                 from app.services.alerts import broadcast_alert_events
 
@@ -144,6 +184,16 @@ async def ingest_batch(
                         device.id,
                         sensor_reading_message(result.reading, device),
                     )
+                    if result.onboarding_connected:
+                        from app.services.onboarding import onboarding_event
+
+                        await connection_manager.broadcast_device_status(
+                            device.id,
+                            onboarding_event(
+                                device.onboarding_session,
+                                "onboarding.connected",
+                            ),
+                        )
                     if alert_events:
                         from app.services.alerts import broadcast_alert_events
 

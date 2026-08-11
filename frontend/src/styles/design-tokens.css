@@ -19,7 +19,7 @@
   --sd-radius-md: 18px;
   --sd-radius-lg: 30px;
   --sd-container: min(1320px, calc(100vw - 80px));
-  --sd-ease: cubic-bezier(0.22, 1, 0.36, 1);
+  --sd-ease: var(--ease-premium);
   --sd-shadow: 0 40px 120px rgba(0, 0, 0, 0.52);
   --sd-mono: "SFMono-Regular", Consolas, "Liberation Mono", monospace;
 }

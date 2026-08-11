@@ -2,6 +2,7 @@
 #include <Adafruit_SSD1306.h>
 #include <DHT.h>
 #include <HTTPClient.h>
+#include <NetworkClientSecure.h>
 #include <WiFi.h>
 #include <Wire.h>
 
@@ -9,7 +10,9 @@
 #include "DeviceState.h"
 #include "DisplayUi.h"
 #include "FirmwareConfig.h"
+#include "HttpTransport.h"
 #include "OtaManager.h"
+#include "ProvisioningManager.h"
 #include "TelemetryPolicy.h"
 #include "TelemetryQueue.h"
 #include "TimeKeeper.h"
@@ -170,49 +173,85 @@ void sensorTask(void*) {
   }
 }
 
-void networkTask(void*) {
-  uint32_t reconnectCount = 0;
-  uint32_t backoffMs = FirmwareConfig::WIFI_INITIAL_BACKOFF_MS;
-  uint32_t nextAttemptMs = 0;
-  bool connectionStarted = false;
+void provisioningTask(void*) {
   uint32_t lastStackReportMs = 0;
-
-  WiFi.mode(WIFI_STA);
-  WiFi.setAutoReconnect(false);
-
   while (true) {
-    const uint32_t nowMs = millis();
+    provisioningManager.tick();
     if (WiFi.status() == WL_CONNECTED) {
       timeKeeper.tick(true);
-      const String ip = WiFi.localIP().toString();
-      deviceState.updateNetwork(WifiState::CONNECTED, WiFi.RSSI(), ip.c_str(),
-                                reconnectCount);
-      backoffMs = FirmwareConfig::WIFI_INITIAL_BACKOFF_MS;
-      connectionStarted = false;
-    } else if (!connectionStarted ||
-               static_cast<int32_t>(nowMs - nextAttemptMs) >= 0) {
-      deviceState.updateNetwork(WifiState::CONNECTING, -127, "--",
-                                reconnectCount);
-      WiFi.disconnect(false, false);
-      WiFi.begin(ssid, password);
-      connectionStarted = true;
-      ++reconnectCount;
-      nextAttemptMs = nowMs + backoffMs;
-      backoffMs = min<uint32_t>(backoffMs * 2,
-                                FirmwareConfig::WIFI_MAX_BACKOFF_MS);
-      if (FirmwareConfig::DEBUG_LOGGING) {
-        Serial.printf("[wifi] connect attempt %lu\n",
-                      static_cast<unsigned long>(reconnectCount));
-      }
-    } else {
-      deviceState.updateNetwork(WifiState::DISCONNECTED, -127, "--",
-                                reconnectCount);
     }
-
-    debugTaskStack("network", lastStackReportMs);
-    vTaskDelay(pdMS_TO_TICKS(250));
+    debugTaskStack("provisioning", lastStackReportMs);
+    vTaskDelay(pdMS_TO_TICKS(20));
   }
 }
+
+class DiscardResponseStream final : public Stream {
+ public:
+  int available() override { return 0; }
+  int read() override { return -1; }
+  int peek() override { return -1; }
+  void flush() override {}
+  size_t write(uint8_t) override { return 1; }
+  size_t write(const uint8_t*, size_t size) override { return size; }
+};
+
+class TelemetryHttpSession {
+ public:
+  int32_t post(const char* url, const char* apiKey, char* body,
+               size_t bodyLength) {
+    if (!ensure(url)) return -3;
+
+    http_.addHeader("Content-Type", "application/json");
+    http_.addHeader("X-Device-API-Key", apiKey);
+    const int32_t responseCode =
+        http_.POST(reinterpret_cast<uint8_t*>(body), bodyLength);
+    if (responseCode < 0) {
+      reset();
+      return responseCode;
+    }
+
+    DiscardResponseStream responseSink;
+    if (http_.writeToStream(&responseSink) < 0) {
+      // The telemetry commit may already have succeeded; idempotent event IDs
+      // make a later retry safe after rebuilding the connection.
+      reset();
+    }
+    return responseCode;
+  }
+
+ private:
+  bool ensure(const char* url) {
+    if (ready_ && url_ == url) return true;
+    reset();
+    if (!HttpTransport::begin(
+            http_, plain_, secure_, String(url),
+            FirmwareConfig::HTTP_TIMEOUT_MS,
+            FirmwareConfig::SERVER_ROOT_CA_PEM,
+            FirmwareConfig::ALLOW_INSECURE_LOCAL_API)) {
+      return false;
+    }
+    http_.setReuse(true);
+    url_ = url;
+    ready_ = true;
+    return true;
+  }
+
+  void reset() {
+    if (ready_) http_.end();
+    plain_.stop();
+    secure_.stop();
+    ready_ = false;
+    url_ = "";
+  }
+
+  HTTPClient http_;
+  WiFiClient plain_;
+  NetworkClientSecure secure_;
+  String url_;
+  bool ready_ = false;
+};
+
+TelemetryHttpSession telemetryHttpSession;
 
 bool uploadRecord(const TelemetryRecord& record, const DeviceSnapshot& snapshot,
                   const char* retryState, int32_t& responseCode) {
@@ -280,16 +319,15 @@ bool uploadRecord(const TelemetryRecord& record, const DeviceSnapshot& snapshot,
     return false;
   }
 
-  HTTPClient http;
-  http.setTimeout(FirmwareConfig::HTTP_TIMEOUT_MS);
-  if (!http.begin(serverUrl)) {
+  char serverUrl[192];
+  char apiKey[97];
+  if (!provisioningManager.copyCredentials(
+          serverUrl, sizeof(serverUrl), apiKey, sizeof(apiKey))) {
     responseCode = -3;
     return false;
   }
-  http.addHeader("Content-Type", "application/json");
-  http.addHeader("X-Device-API-Key", deviceApiKey);
-  responseCode = http.POST(reinterpret_cast<uint8_t*>(json), length);
-  http.end();
+  responseCode = telemetryHttpSession.post(
+      serverUrl, apiKey, json, static_cast<size_t>(length));
   return responseCode >= 200 && responseCode < 300;
 }
 
@@ -299,6 +337,7 @@ void telemetryTask(void*) {
   uint32_t nextAttemptMs = 0;
   uint16_t failureCount = 0;
   bool authenticationPaused = false;
+  bool firstUploadAnnounced = false;
 
   while (true) {
     DeviceSnapshot snapshot;
@@ -308,6 +347,7 @@ void telemetryTask(void*) {
           static_cast<int32_t>(nowMs - nextAttemptMs) >= 0;
       const bool connected =
           snapshot.wifiState == WifiState::CONNECTED &&
+          provisioningManager.readyForTelemetry() &&
           !otaManager.inProgress();
       if (authenticationPaused && due) authenticationPaused = false;
 
@@ -318,7 +358,11 @@ void telemetryTask(void*) {
           telemetryQueueReady ? telemetryQueue.size() : 0;
 
       TelemetryRecord current;
-      bool currentValid = snapshot.temperatureValid && snapshot.humidityValid;
+      // Buffer readings during a network outage only when they belong to an
+      // already-verified device. An unassigned monitor in setup must not carry
+      // pre-ownership data into the next account that provisions it.
+      bool currentValid = provisioningManager.hasVerifiedIdentity() &&
+                          snapshot.temperatureValid && snapshot.humidityValid;
       if (currentValid) {
         const float temperatureF =
             snapshot.temperatureC * 9.0F / 5.0F + 32.0F;
@@ -340,7 +384,25 @@ void telemetryTask(void*) {
             TelemetryPolicy::classifyHttpStatus(responseCode);
         if (disposition == TelemetryPolicy::UploadDisposition::SUCCESS) {
           failureCount = 0;
+          if (!firstUploadAnnounced) {
+            Serial.println(
+                "{\"type\":\"progress\",\"protocol_version\":1,"
+                "\"status\":\"first_reading_sent\"}");
+            firstUploadAnnounced = true;
+          }
           nextAttemptMs = nowMs + FirmwareConfig::UPLOAD_INTERVAL_MS;
+        } else if (
+            disposition ==
+            TelemetryPolicy::UploadDisposition::CREDENTIALS_REVOKED) {
+          // The backend no longer recognizes this identity. Clear the saved
+          // identity and queue so readings from the old ownership context can
+          // never be replayed into a newly provisioned device.
+          authenticationPaused = true;
+          ++failureCount;
+          nextAttemptMs = nowMs + FirmwareConfig::AUTHENTICATION_RECHECK_MS;
+          Serial.println(
+              "[auth] device credentials revoked; returning to setup");
+          provisioningManager.requestFactoryReset();
         } else if (
             disposition ==
             TelemetryPolicy::UploadDisposition::AUTHENTICATION_PAUSE) {
@@ -395,11 +457,26 @@ void telemetryTask(void*) {
             if (!telemetryQueue.acknowledge(queued.sequence)) break;
             uploadedSuccessfully = true;
             failureCount = 0;
+            if (!firstUploadAnnounced) {
+              Serial.println(
+                  "{\"type\":\"progress\",\"protocol_version\":1,"
+                  "\"status\":\"first_reading_sent\"}");
+              firstUploadAnnounced = true;
+            }
             vTaskDelay(pdMS_TO_TICKS(FirmwareConfig::QUEUE_DRAIN_PACE_MS));
             continue;
           }
           uploadedSuccessfully = false;
           if (disposition ==
+              TelemetryPolicy::UploadDisposition::CREDENTIALS_REVOKED) {
+            authenticationPaused = true;
+            ++failureCount;
+            nextAttemptMs =
+                nowMs + FirmwareConfig::AUTHENTICATION_RECHECK_MS;
+            Serial.println(
+                "[auth] device credentials revoked; returning to setup");
+            provisioningManager.requestFactoryReset();
+          } else if (disposition ==
               TelemetryPolicy::UploadDisposition::AUTHENTICATION_PAUSE) {
             telemetryQueue.incrementRetry(queued.sequence);
             authenticationPaused = true;
@@ -472,7 +549,14 @@ void displayTask(void*) {
       ButtonEvent event;
       while (buttonEventQueue != nullptr &&
              xQueueReceive(buttonEventQueue, &event, 0) == pdTRUE) {
-        displayUi.handleButton(event, snapshot);
+        const UiAction action = displayUi.handleButton(event, snapshot);
+        if (action == UiAction::START_RECONFIGURATION) {
+          provisioningManager.requestReconfiguration();
+        } else if (action == UiAction::CANCEL_RECONFIGURATION) {
+          provisioningManager.requestCancel();
+        } else if (action == UiAction::FACTORY_RESET) {
+          provisioningManager.requestFactoryReset();
+        }
       }
       displayUi.tick(snapshot, millis());
     }
@@ -505,6 +589,14 @@ void otaTask(void*) {
     vTaskDelayUntil(&lastWake, pdMS_TO_TICKS(1000));
   }
 }
+
+void resetTelemetryIdentity() {
+  if (!telemetryQueueReady) return;
+  if (!telemetryQueue.resetForNewDevice()) {
+    Serial.println("[storage] telemetry identity reset failed");
+    telemetryQueueReady = false;
+  }
+}
 }  // namespace
 
 void setup() {
@@ -526,6 +618,11 @@ void setup() {
   if (!otaManager.begin()) {
     Serial.println("[ota] persistent result tracking unavailable; OTA disabled");
   }
+  if (!provisioningManager.begin(ssid, password, serverUrl, deviceApiKey,
+                                 resetTelemetryIdentity)) {
+    Serial.println(
+        "[setup] provisioning storage unavailable; network remains offline");
+  }
   buttonEventQueue = xQueueCreate(8, sizeof(ButtonEvent));
   if (buttonEventQueue == nullptr) {
     Serial.println("[fatal] button event queue allocation failed");
@@ -535,8 +632,8 @@ void setup() {
   xTaskCreatePinnedToCore(sensorTask, "sensors",
                           FirmwareConfig::SENSOR_TASK_STACK, nullptr, 2, nullptr,
                           1);
-  xTaskCreatePinnedToCore(networkTask, "network",
-                          FirmwareConfig::NETWORK_TASK_STACK, nullptr, 2,
+  xTaskCreatePinnedToCore(provisioningTask, "provisioning",
+                          FirmwareConfig::PROVISIONING_TASK_STACK, nullptr, 2,
                           nullptr, 0);
   xTaskCreatePinnedToCore(telemetryTask, "telemetry",
                           FirmwareConfig::TELEMETRY_TASK_STACK, nullptr, 1,

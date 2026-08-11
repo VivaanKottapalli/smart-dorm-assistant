@@ -1,5 +1,6 @@
 import { motion } from 'framer-motion'
 import { Container } from './Primitives'
+import { MaskedText } from '../../motion/MotionPrimitives'
 
 const parts = [
   ['01', 'DHT11', 'Temperature + humidity'],
@@ -22,14 +23,11 @@ export default function InsideDeviceSection() {
           >
             INSIDE THE DEVICE
           </motion.p>
-          <motion.h2
-            initial={{ clipPath: 'inset(0 0 100% 0)', y: 28 }}
-            whileInView={{ clipPath: 'inset(0 0 0% 0)', y: 0 }}
-            viewport={{ once: true, amount: 0.4 }}
-            transition={{ duration: 0.9, ease: [0.16, 1, 0.3, 1] }}
-          >
-            A small monitor with a complete point of view.
-          </motion.h2>
+          <MaskedText
+            as="h2"
+            lines="A small monitor with a complete point of view."
+            amount={0.08}
+          />
           <motion.p
             initial={{ opacity: 0, filter: 'blur(9px)' }}
             whileInView={{ opacity: 1, filter: 'blur(0px)' }}

@@ -23,7 +23,6 @@ from app.services.alerts import (
 )
 from app.services.readings import authenticate_device
 
-
 router = APIRouter(tags=["Alerts"])
 
 

@@ -43,6 +43,9 @@ class DevicePublic(BaseModel):
     device_type: str
     firmware_version: str | None
     api_key_prefix: str | None
+    description: str
+    hardware_id: str | None
+    access_role: Literal["owner", "manager", "viewer"] = "owner"
     is_enabled: bool
     status: Literal["online", "offline", "never_connected", "disabled"]
     owner_id: int
@@ -51,6 +54,7 @@ class DevicePublic(BaseModel):
     uptime_seconds: int | None
     hardware_model: str
     expected_reporting_interval_seconds: int
+    online_threshold_seconds: int
     buffered_reading_count: int
     oldest_buffered_at: datetime | None
     oldest_buffered_age_seconds: int | None
@@ -75,3 +79,10 @@ class DeviceKeyRotated(BaseModel):
 class WebSocketTicket(BaseModel):
     ticket: str
     expires_in_seconds: int
+
+
+class DeviceConfigurationStatus(BaseModel):
+    device_id: int
+    device_name: str
+    hardware_model: str
+    expected_reporting_interval_seconds: int

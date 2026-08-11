@@ -59,6 +59,17 @@ export function getApiErrorMessage(error) {
   if (!(error instanceof ApiError)) {
     return 'Something unexpected happened. Please try again.'
   }
+  if (error.code === 'validation_error' && Array.isArray(error.details)) {
+    const first = error.details[0]
+    const field = first?.location?.at(-1)
+    const message = first?.message?.replace(/^Value error,\s*/i, '')
+    if (field && message) {
+      const label = String(field)
+        .replaceAll('_', ' ')
+        .replace(/^\w/, character => character.toUpperCase())
+      return `${label}: ${message.replace(/[.!?]+$/, '')}.`
+    }
+  }
 
   const messages = {
     network: 'The Smart Dorm API is offline. Start FastAPI, then retry.',
@@ -70,6 +81,13 @@ export function getApiErrorMessage(error) {
     not_found: 'The selected device no longer exists.',
     device_not_found: 'The selected device no longer exists.',
     device_disabled: 'This device is disabled. Re-enable it before sending readings.',
+    device_role_forbidden: 'Your sharing role does not allow this action.',
+    invalid_setup_code: 'This setup code expired or is no longer available. Generate a new code.',
+    setup_attempts_exceeded: 'Too many setup attempts. Generate a new setup code.',
+    monitor_already_provisioned: 'This monitor is already assigned. Reset or transfer it before trying again.',
+    invitation_already_pending: 'An invitation is already pending for that email address.',
+    member_already_exists: 'That person already has access to this monitor.',
+    invitation_not_available: 'This invitation expired or is no longer available.',
     validation_error: 'Check the highlighted values and try again.',
     account_conflict: 'That email address or username is already registered.',
     device_conflict: 'The device could not be saved because of a conflict.',

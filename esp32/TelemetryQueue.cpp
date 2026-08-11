@@ -8,7 +8,29 @@
 
 #include "TelemetryPolicy.h"
 
+namespace {
+class QueueLock {
+ public:
+  explicit QueueLock(SemaphoreHandle_t mutex) : mutex_(mutex) {
+    locked_ =
+        mutex_ != nullptr &&
+        xSemaphoreTakeRecursive(mutex_, pdMS_TO_TICKS(250)) == pdTRUE;
+  }
+  ~QueueLock() {
+    if (locked_) xSemaphoreGiveRecursive(mutex_);
+  }
+  explicit operator bool() const { return locked_; }
+
+ private:
+  SemaphoreHandle_t mutex_;
+  bool locked_ = false;
+};
+}  // namespace
+
 bool TelemetryQueue::begin() {
+  if (mutex_ == nullptr) mutex_ = xSemaphoreCreateRecursiveMutex();
+  QueueLock lock(mutex_);
+  if (!lock) return false;
   // Always establish a boot-unique fallback identity first. If persistent
   // storage is unavailable, live readings still receive IDs that cannot be
   // mistaken for records from a previous boot.
@@ -54,6 +76,8 @@ TelemetryRecord TelemetryQueue::createRecord(
     float temperatureF, float humidityPercent, float light, float noise,
     int32_t wifiRssi, uint32_t uptimeMs, uint64_t epochSeconds,
     bool timeTrusted) {
+  QueueLock lock(mutex_);
+  if (!lock) return TelemetryRecord{};
   if (nextSequence_ >= sequenceLimit_) reserveSequenceBlock();
   TelemetryRecord record;
   record.deviceInstanceId = instanceId_;
@@ -72,6 +96,8 @@ TelemetryRecord TelemetryQueue::createRecord(
 }
 
 bool TelemetryQueue::enqueue(TelemetryRecord record) {
+  QueueLock lock(mutex_);
+  if (!lock) return false;
   if (!ready_) return false;
   std::vector<TelemetryRecord> records = loadValid();
   if (records.size() >= MAX_RECORDS) {
@@ -89,6 +115,8 @@ bool TelemetryQueue::enqueue(TelemetryRecord record) {
 }
 
 bool TelemetryQueue::peek(TelemetryRecord& record) {
+  QueueLock lock(mutex_);
+  if (!lock) return false;
   const std::vector<TelemetryRecord> records = loadValid();
   if (records.empty()) return false;
   record = records.front();
@@ -96,6 +124,8 @@ bool TelemetryQueue::peek(TelemetryRecord& record) {
 }
 
 bool TelemetryQueue::acknowledge(uint64_t sequence) {
+  QueueLock lock(mutex_);
+  if (!lock) return false;
   std::vector<TelemetryRecord> records = loadValid();
   if (records.empty() || records.front().sequence != sequence) return false;
   records.erase(records.begin());
@@ -103,12 +133,16 @@ bool TelemetryQueue::acknowledge(uint64_t sequence) {
 }
 
 bool TelemetryQueue::discard(uint64_t sequence) {
+  QueueLock lock(mutex_);
+  if (!lock) return false;
   if (!acknowledge(sequence)) return false;
   recordDrops(1);
   return true;
 }
 
 bool TelemetryQueue::incrementRetry(uint64_t sequence) {
+  QueueLock lock(mutex_);
+  if (!lock) return false;
   std::vector<TelemetryRecord> records = loadValid();
   if (records.empty() || records.front().sequence != sequence) return false;
   if (records.front().retryCount < UINT16_MAX) ++records.front().retryCount;
@@ -116,11 +150,52 @@ bool TelemetryQueue::incrementRetry(uint64_t sequence) {
   return compact(records);
 }
 
-size_t TelemetryQueue::size() { return ready_ ? loadValid().size() : 0; }
+size_t TelemetryQueue::size() {
+  QueueLock lock(mutex_);
+  return lock && ready_ ? loadValid().size() : 0;
+}
+
+uint64_t TelemetryQueue::droppedCount() const {
+  QueueLock lock(mutex_);
+  return lock ? droppedCount_ : 0;
+}
+
+void TelemetryQueue::noteDrop() {
+  QueueLock lock(mutex_);
+  if (lock) recordDrops(1);
+}
+
+bool TelemetryQueue::resetForNewDevice() {
+  QueueLock lock(mutex_);
+  if (!lock || !ready_) return false;
+  ready_ = false;
+  preferences_.clear();
+  if (LittleFS.exists(TEMP_PATH)) LittleFS.remove(TEMP_PATH);
+  if (LittleFS.exists(BACKUP_PATH)) LittleFS.remove(BACKUP_PATH);
+  if (LittleFS.exists(QUEUE_PATH)) LittleFS.remove(QUEUE_PATH);
+  do {
+    instanceId_ = esp_random();
+  } while (instanceId_ == 0);
+  do {
+    bootId_ = esp_random();
+  } while (bootId_ == 0);
+  droppedCount_ = 0;
+  if (preferences_.putUInt("instance", instanceId_) == 0 ||
+      !reserveSequenceBlock()) {
+    return false;
+  }
+  File queue = LittleFS.open(QUEUE_PATH, FILE_WRITE);
+  if (!queue) return false;
+  queue.close();
+  ready_ = true;
+  return true;
+}
 
 uint32_t TelemetryQueue::oldestAgeSeconds(uint32_t nowUptimeMs,
                                           uint64_t nowEpochSeconds,
                                           bool timeTrusted) {
+  QueueLock lock(mutex_);
+  if (!lock) return 0;
   TelemetryRecord record;
   if (!peek(record)) return 0;
   if (timeTrusted && (record.flags & TELEMETRY_FLAG_TIME_TRUSTED) != 0 &&
@@ -137,6 +212,8 @@ uint32_t TelemetryQueue::oldestAgeSeconds(uint32_t nowUptimeMs,
 }
 
 bool TelemetryQueue::oldestTrustedTimestamp(uint64_t& epochSeconds) {
+  QueueLock lock(mutex_);
+  if (!lock) return false;
   TelemetryRecord record;
   if (!peek(record) ||
       (record.flags & TELEMETRY_FLAG_TIME_TRUSTED) == 0) {
@@ -154,41 +231,93 @@ void TelemetryQueue::eventId(const TelemetryRecord& record, char* output,
 }
 
 bool TelemetryQueue::recoverFiles() {
+  std::vector<TelemetryRecord> queueRecords;
+  std::vector<TelemetryRecord> tempRecords;
+  std::vector<TelemetryRecord> backupRecords;
+  size_t queueCorrupt = 0;
+  size_t tempCorrupt = 0;
+  size_t backupCorrupt = 0;
+  bool queueComplete = false;
+  bool tempComplete = false;
+  bool backupComplete = false;
   if (LittleFS.exists(QUEUE_PATH)) {
+    queueRecords =
+        loadValidFrom(QUEUE_PATH, &queueCorrupt, &queueComplete);
+  }
+  if (LittleFS.exists(TEMP_PATH)) {
+    tempRecords = loadValidFrom(TEMP_PATH, &tempCorrupt, &tempComplete);
+  }
+  if (LittleFS.exists(BACKUP_PATH)) {
+    backupRecords =
+        loadValidFrom(BACKUP_PATH, &backupCorrupt, &backupComplete);
+  }
+
+  if (queueComplete) {
     if (LittleFS.exists(TEMP_PATH)) LittleFS.remove(TEMP_PATH);
     if (LittleFS.exists(BACKUP_PATH)) LittleFS.remove(BACKUP_PATH);
     return true;
   }
-  if (LittleFS.exists(TEMP_PATH)) {
-    if (LittleFS.rename(TEMP_PATH, QUEUE_PATH)) {
-      if (LittleFS.exists(BACKUP_PATH)) LittleFS.remove(BACKUP_PATH);
-      return true;
-    }
+
+  const char* recoveryPath = nullptr;
+  if (tempComplete) {
+    recoveryPath = TEMP_PATH;
+  } else if (backupComplete) {
+    recoveryPath = BACKUP_PATH;
   }
-  if (LittleFS.exists(BACKUP_PATH)) {
-    return LittleFS.rename(BACKUP_PATH, QUEUE_PATH);
+  if (recoveryPath != nullptr) {
+    if (LittleFS.exists(QUEUE_PATH)) LittleFS.remove(QUEUE_PATH);
+    if (!LittleFS.rename(recoveryPath, QUEUE_PATH)) return false;
+    if (LittleFS.exists(TEMP_PATH)) LittleFS.remove(TEMP_PATH);
+    if (LittleFS.exists(BACKUP_PATH)) LittleFS.remove(BACKUP_PATH);
+    Serial.println("[storage] recovered telemetry queue after interrupted write");
+    return true;
   }
-  File file = LittleFS.open(QUEUE_PATH, FILE_WRITE);
-  if (!file) return false;
-  file.close();
+
+  const std::vector<TelemetryRecord>* salvage = &queueRecords;
+  size_t corrupt = queueCorrupt;
+  if (tempRecords.size() > salvage->size()) {
+    salvage = &tempRecords;
+    corrupt = tempCorrupt;
+  }
+  if (backupRecords.size() > salvage->size()) {
+    salvage = &backupRecords;
+    corrupt = backupCorrupt;
+  }
+  if (LittleFS.exists(QUEUE_PATH)) LittleFS.remove(QUEUE_PATH);
+  if (LittleFS.exists(TEMP_PATH)) LittleFS.remove(TEMP_PATH);
+  if (LittleFS.exists(BACKUP_PATH)) LittleFS.remove(BACKUP_PATH);
+  if (!compact(*salvage)) return false;
+  if (corrupt > 0) {
+    recordDrops(corrupt);
+    Serial.printf("[storage] salvaged queue; discarded %u corrupt records\n",
+                  static_cast<unsigned>(corrupt));
+  }
   return true;
 }
 
-std::vector<TelemetryRecord> TelemetryQueue::loadValid(size_t* corruptCount) {
+std::vector<TelemetryRecord> TelemetryQueue::loadValidFrom(
+    const char* path, size_t* corruptCount, bool* complete) {
   std::vector<TelemetryRecord> records;
   size_t invalid = 0;
-  File file = LittleFS.open(QUEUE_PATH, FILE_READ);
+  bool structurallyComplete = true;
+  File file = LittleFS.open(path, FILE_READ);
   if (!file) {
     if (corruptCount) *corruptCount = 0;
+    if (complete) *complete = false;
     return records;
   }
   while (file.available()) {
     TelemetryRecord record;
-    const size_t bytes = file.readBytes(
-        reinterpret_cast<char*>(&record), sizeof(record));
-    if (bytes != sizeof(record) || !valid(record)) {
+    const size_t bytes =
+        file.readBytes(reinterpret_cast<char*>(&record), sizeof(record));
+    if (bytes != sizeof(record)) {
       ++invalid;
-      if (bytes != sizeof(record)) break;
+      structurallyComplete = false;
+      break;
+    }
+    if (!valid(record)) {
+      ++invalid;
+      structurallyComplete = false;
       continue;
     }
     records.push_back(record);
@@ -200,7 +329,13 @@ std::vector<TelemetryRecord> TelemetryQueue::loadValid(size_t* corruptCount) {
         return TelemetryPolicy::sequenceBefore(left.sequence, right.sequence);
       });
   if (corruptCount) *corruptCount = invalid;
+  if (complete) *complete = structurallyComplete && invalid == 0;
   return records;
+}
+
+std::vector<TelemetryRecord> TelemetryQueue::loadValid(
+    size_t* corruptCount) {
+  return loadValidFrom(QUEUE_PATH, corruptCount);
 }
 
 bool TelemetryQueue::compact(const std::vector<TelemetryRecord>& records) {

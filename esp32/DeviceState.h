@@ -79,6 +79,8 @@ struct DeviceSnapshot {
   uint32_t freeHeapBytes = 0;
   ProvisioningState provisioningState = ProvisioningState::CONFIGURED;
   char setupSsid[33] = "SmartDorm-Setup";
+  char setupPassword[16] = "";
+  char setupMessage[48] = "Ready for setup";
   char deviceName[33] = "Smart Dorm";
   uint16_t activeAlerts = ALERT_DEVICE_OFFLINE;
 };
@@ -104,7 +106,10 @@ class DeviceStateStore {
                  const char* message);
   void updateRemoteAlert(bool active, const char* message = nullptr);
   void updateHeartbeat(uint32_t uptimeSeconds, uint32_t freeHeapBytes);
-  void setProvisioning(ProvisioningState state, const char* setupSsid = nullptr);
+  void setProvisioning(ProvisioningState state,
+                       const char* setupSsid = nullptr,
+                       const char* setupPassword = nullptr,
+                       const char* setupMessage = nullptr);
   void setDeviceName(const char* deviceName);
 
  private:

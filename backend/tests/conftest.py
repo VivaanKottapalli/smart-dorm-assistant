@@ -1,6 +1,6 @@
 import os
-from pathlib import Path
 import sys
+from pathlib import Path
 
 BACKEND = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(BACKEND))
@@ -10,13 +10,16 @@ os.environ["ENVIRONMENT"] = "test"
 
 import pytest
 from fastapi.testclient import TestClient
+
 from app.database import engine
 from app.main import app
 from app.models import Base
+from app.services.rate_limits import auth_rate_limiter
 
 
 @pytest.fixture(autouse=True)
 def clean_database():
+    auth_rate_limiter.reset()
     Base.metadata.drop_all(engine)
     Base.metadata.create_all(engine)
     yield

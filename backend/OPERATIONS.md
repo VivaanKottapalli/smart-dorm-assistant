@@ -55,7 +55,7 @@ of the configured online threshold and the device reporting interval, then adds
 the preference's violation duration. Ownership is enforced on every user
 endpoint.
 
-The WebSocket sends `alert_created`, `alert_updated`, `alert_acknowledged`, and
+The WebSocket sends `alert_new`, `alert_update`, `alert_acknowledged`, and
 `alert_resolved` only after committed state changes. Browser notifications use
 the Notification API while the application is open. They are not service-worker
 push and cannot provide guaranteed background delivery. Permission is requested

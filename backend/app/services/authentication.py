@@ -9,8 +9,10 @@ from app.models import User
 from app.schemas import UserCreate, UserLogin
 from app.security import create_access_token, hash_password, verify_password
 
-
 logger = logging.getLogger("smart_dorm.auth")
+_DUMMY_PASSWORD_HASH = (
+    "$2b$12$MAHEb8qGr7mbwTteAlPRSOqkGIpjUiHMGrWE8EmEkJQFAnhqpH/K."
+)
 
 
 def register_user(db: Session, data: UserCreate) -> dict:
@@ -50,8 +52,12 @@ def register_user(db: Session, data: UserCreate) -> dict:
 def authenticate_user(db: Session, data: UserLogin) -> dict:
     email = data.email.lower().strip()
     user = db.query(User).filter(User.email == email).first()
-    if user is None or not verify_password(data.password, user.hashed_password):
-        logger.warning("failed_login email=%s", email)
+    password_matches = verify_password(
+        data.password,
+        user.hashed_password if user is not None else _DUMMY_PASSWORD_HASH,
+    )
+    if user is None or not password_matches:
+        logger.warning("failed_login")
         raise AppError(
             401,
             "INVALID_CREDENTIALS",

@@ -5,14 +5,21 @@ venv/
 .venv/
 __pycache__/
 *.py[cod]
+*.obj
+*.exe
 *.log
 .codex-logs/
+.pytest_cache/
+.ruff_cache/
+.coverage
+htmlcov/
 
 # Environment variables
 .env
 .env.*
 !.env.example
 !**/.env.example
+!.env.docker.example
 
 # ==========================
 # React / Node

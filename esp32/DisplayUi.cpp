@@ -45,8 +45,8 @@ bool DisplayUi::begin() {
   return true;
 }
 
-void DisplayUi::handleButton(const ButtonEvent& event,
-                             const DeviceSnapshot& snapshot) {
+UiAction DisplayUi::handleButton(const ButtonEvent& event,
+                                 const DeviceSnapshot& snapshot) {
   const uint32_t nowMs = event.timestampMs;
   lastInteractionAtMs_ = nowMs;
   manualPauseUntilMs_ = nowMs + FirmwareConfig::MANUAL_ROTATION_PAUSE_MS;
@@ -54,15 +54,20 @@ void DisplayUi::handleButton(const ButtonEvent& event,
   if (event.type == ButtonEventType::FACTORY_RESET_HOLD) {
     previousScreen_ = screen_;
     setScreen(ScreenId::SETUP, nowMs, true);
-    return;
+    return UiAction::FACTORY_RESET;
   }
 
   if (event.type == ButtonEventType::LONG_PRESS) {
+    if (snapshot.provisioningState != ProvisioningState::CONFIGURED) {
+      setScreen(ScreenId::SETUP, nowMs, true);
+      return UiAction::CANCEL_RECONFIGURATION;
+    }
     if (screen_ == ScreenId::ACTION_MENU) {
       if (menuSelection_ == 0) {
         setScreen(ScreenId::HOME, nowMs, true);
       } else if (menuSelection_ == 1) {
         setScreen(ScreenId::SETUP, nowMs, true);
+        return UiAction::START_RECONFIGURATION;
       } else {
         setScreen(previousScreen_, nowMs, true);
       }
@@ -71,7 +76,7 @@ void DisplayUi::handleButton(const ButtonEvent& event,
       menuSelection_ = 0;
       setScreen(ScreenId::ACTION_MENU, nowMs, true);
     }
-    return;
+    return UiAction::NONE;
   }
 
   if (screen_ == ScreenId::ACTION_MENU) {
@@ -81,7 +86,7 @@ void DisplayUi::handleButton(const ButtonEvent& event,
       menuSelection_ = (menuSelection_ + 1) % 3;
     }
     dirty_ = true;
-    return;
+    return UiAction::NONE;
   }
 
   if (event.type == ButtonEventType::PREVIOUS) {
@@ -95,10 +100,26 @@ void DisplayUi::handleButton(const ButtonEvent& event,
       advanceScreen(1, snapshot, nowMs);
     }
   }
+  return UiAction::NONE;
 }
 
 void DisplayUi::tick(const DeviceSnapshot& snapshot, uint32_t nowMs) {
   if (!displayAvailable_) return;
+
+  if (snapshot.provisioningState != ProvisioningState::CONFIGURED) {
+    provisioningConfiguredAtMs_ = 0;
+    if (screen_ != ScreenId::BOOT && screen_ != ScreenId::SETUP) {
+      previousScreen_ = screen_;
+      setScreen(ScreenId::SETUP, nowMs, false);
+    }
+  } else if (screen_ == ScreenId::SETUP) {
+    if (provisioningConfiguredAtMs_ == 0) {
+      provisioningConfiguredAtMs_ = nowMs;
+    } else if (elapsed(nowMs, provisioningConfiguredAtMs_, 1800)) {
+      provisioningConfiguredAtMs_ = 0;
+      setScreen(ScreenId::HOME, nowMs, false);
+    }
+  }
 
   if (screen_ == ScreenId::BOOT &&
       elapsed(nowMs, bootStartedAtMs_, FirmwareConfig::BOOT_ANIMATION_MS)) {
@@ -483,11 +504,12 @@ void DisplayUi::renderSetup(const DeviceSnapshot& snapshot, uint32_t nowMs) {
     case ProvisioningState::SETUP_AP_ACTIVE:
       display_.setCursor(0, 15);
       display_.print(F("Connect to:"));
-      printTruncated(0, 27, snapshot.setupSsid, 21);
-      display_.setCursor(0, 42);
-      display_.print(F("Open 192.168.4.1"));
-      display_.setCursor(0, 54);
-      display_.print(F("Hold: cancel"));
+      printTruncated(0, 26, snapshot.setupSsid, 21);
+      display_.setCursor(0, 38);
+      display_.print(F("Pass: "));
+      display_.print(snapshot.setupPassword);
+      display_.setCursor(0, 51);
+      display_.print(F("192.168.4.1"));
       break;
     case ProvisioningState::CONNECTING_WIFI:
       display_.setCursor(0, 25);
@@ -506,10 +528,9 @@ void DisplayUi::renderSetup(const DeviceSnapshot& snapshot, uint32_t nowMs) {
     case ProvisioningState::CONNECTION_ERROR:
       display_.setCursor(0, 18);
       display_.print(F("Setup failed"));
-      display_.setCursor(0, 33);
-      display_.print(F("Check WiFi/key"));
-      display_.setCursor(0, 48);
-      display_.print(F("Hold to retry"));
+      printTruncated(0, 33, snapshot.setupMessage, 21);
+      display_.setCursor(0, 49);
+      display_.print(F("Retrying safely"));
       break;
   }
 }

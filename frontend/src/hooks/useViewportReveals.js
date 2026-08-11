@@ -2,40 +2,10 @@ import { useLayoutEffect } from 'react'
 import { useReducedMotion } from './useReducedMotion'
 
 const revealGroups = [
-  { selector: '.sd-impact__index', kind: 'swipe-left' },
-  { selector: '.sd-impact__statement > .sd-eyebrow', kind: 'swipe-left' },
-  { selector: '.sd-impact__statement > h2', kind: 'swipe-up', start: 1 },
-  { selector: '.sd-impact__statement > p:last-child', kind: 'fade', start: 2 },
-  { selector: '.sd-impact__signals article', kind: 'pop' },
-
   { selector: '.sd-dashboard__sidebar', kind: 'swipe-left' },
-  { selector: '.sd-dashboard__main > header', kind: 'swipe-up' },
-  { selector: '.sd-dashboard__intro > *', kind: 'swipe-up' },
-  { selector: '.sd-dashboard__metrics article', kind: 'pop' },
-  { selector: '.sd-dashboard__lower > article', kind: 'pop', start: 1 },
-
-  { selector: '.sd-inside__copy > .sd-eyebrow', kind: 'swipe-left' },
-  { selector: '.sd-inside__copy > h2', kind: 'swipe-up', start: 1 },
-  { selector: '.sd-inside__copy > p:not(.sd-eyebrow)', kind: 'fade', start: 2 },
-  { selector: '.sd-inside__parts li', kind: 'swipe-left', start: 1 },
-  { selector: '.sd-inside__lab', kind: 'pop', start: 2 },
-
-  { selector: '.sd-architecture__heading > .sd-eyebrow', kind: 'swipe-left' },
-  { selector: '.sd-architecture__heading > h2', kind: 'swipe-up', start: 1 },
-  { selector: '.sd-architecture__heading > p:last-child', kind: 'fade', start: 2 },
-  { selector: '.sd-architecture__node', kind: 'pop' },
-  { selector: '.sd-architecture__capabilities span', kind: 'swipe-up' },
-
-  { selector: '.sd-analytics-story__heading .sd-eyebrow', kind: 'swipe-left' },
-  { selector: '.sd-analytics-story__heading h2', kind: 'swipe-up', start: 1 },
-  { selector: '.sd-analytics-story__heading > p', kind: 'fade', start: 2 },
-  { selector: '.sd-analytics-story__scale span', kind: 'swipe-left' },
   { selector: '.sd-analytics-story__average', kind: 'fade' },
   { selector: '.sd-analytics-story__axis span', kind: 'swipe-up' },
-  { selector: '.sd-analytics-story__observations > small', kind: 'fade' },
-  { selector: '.sd-analytics-story__observations article', kind: 'swipe-right' },
-
-  { selector: '.sd-final-cta__copy > *', kind: 'swipe-up' }
+  { selector: '.sd-analytics-story__observations > small', kind: 'fade' }
 ]
 
 function findMatches(scope, selector) {

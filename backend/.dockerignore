@@ -1,0 +1,9 @@
+__pycache__/
+*.py[cod]
+*.db
+.env
+.pytest_cache/
+venv/
+.venv/
+firmware_releases/*.bin
+tests/

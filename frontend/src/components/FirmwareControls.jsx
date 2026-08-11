@@ -1,6 +1,16 @@
-import { useCallback, useEffect, useMemo, useState } from 'react'
+import {
+  useCallback,
+  useEffect,
+  useId,
+  useMemo,
+  useRef,
+  useState
+} from 'react'
+import { AnimatePresence, motion } from 'framer-motion'
 
 import { apiRequest, getApiErrorMessage } from '../api'
+import { useReducedMotion } from '../hooks/useReducedMotion'
+import { MOTION } from '../motion/tokens'
 
 const ACTIVE_STATES = new Set([
   'REQUESTED',
@@ -26,11 +36,19 @@ function formatAttempt(value) {
 }
 
 export function FirmwareControls({ device, liveUpdate, initialError = '' }) {
+  const reducedMotion = useReducedMotion()
+  const confirmationTitleId = useId()
+  const confirmationRef = useRef(null)
+  const submittingRef = useRef(false)
   const [status, setStatus] = useState(null)
   const [requestedUpdate, setRequestedUpdate] = useState(null)
   const [error, setError] = useState(initialError)
   const [confirming, setConfirming] = useState(false)
   const [submitting, setSubmitting] = useState(false)
+
+  useEffect(() => {
+    submittingRef.current = submitting
+  }, [submitting])
 
   const loadStatus = useCallback(signal => {
     return apiRequest(
@@ -56,16 +74,41 @@ export function FirmwareControls({ device, liveUpdate, initialError = '' }) {
     }, 0)
     const interval = window.setInterval(
       () => {
-        void loadStatus(controller.signal)
+        if (!document.hidden) void loadStatus(controller.signal)
       },
       15_000
     )
+    const refreshWhenVisible = () => {
+      if (!document.hidden) void loadStatus(controller.signal)
+    }
+    document.addEventListener('visibilitychange', refreshWhenVisible)
     return () => {
       controller.abort()
       window.clearTimeout(initial)
       window.clearInterval(interval)
+      document.removeEventListener('visibilitychange', refreshWhenVisible)
     }
   }, [initialError, loadStatus])
+
+  useEffect(() => {
+    if (!confirming) return undefined
+    const previouslyFocused = document.activeElement
+    const focusFrame = window.requestAnimationFrame(() => {
+      confirmationRef.current?.querySelector('button')?.focus()
+    })
+    const closeOnEscape = event => {
+      if (event.key === 'Escape' && !submittingRef.current) {
+        event.preventDefault()
+        setConfirming(false)
+      }
+    }
+    document.addEventListener('keydown', closeOnEscape)
+    return () => {
+      window.cancelAnimationFrame(focusFrame)
+      document.removeEventListener('keydown', closeOnEscape)
+      previouslyFocused?.focus?.()
+    }
+  }, [confirming])
 
   const update = useMemo(() => {
     if (
@@ -162,6 +205,11 @@ export function FirmwareControls({ device, liveUpdate, initialError = '' }) {
               )}%`
             }} />
           </div>
+          <span className="sr-only" role="status">
+            {update.progress_percent == null
+              ? STATE_COPY[update.state] || update.state
+              : `${Math.round(update.progress_percent)} percent complete`}
+          </span>
           {update.state === 'FAILED' && (
             <p>
               {update.failure_code || 'UPDATE_FAILED'} — {
@@ -182,6 +230,8 @@ export function FirmwareControls({ device, liveUpdate, initialError = '' }) {
             device.is_enabled === false
           }
           onClick={() => setConfirming(true)}
+          aria-haspopup="dialog"
+          aria-expanded={confirming}
         >
           {active
             ? 'Update in progress'
@@ -191,11 +241,32 @@ export function FirmwareControls({ device, liveUpdate, initialError = '' }) {
         </button>
       </footer>
 
+      <AnimatePresence>
       {confirming && (
-        <div className="firmware-confirmation" role="alertdialog" aria-modal="true">
-          <div>
+        <motion.div
+          className="firmware-confirmation"
+          role="alertdialog"
+          aria-modal="true"
+          aria-labelledby={confirmationTitleId}
+          initial={reducedMotion ? false : { opacity: 0 }}
+          animate={{ opacity: 1 }}
+          exit={reducedMotion ? undefined : { opacity: 0 }}
+          transition={{ duration: reducedMotion ? 0 : MOTION.duration.fast }}
+          onMouseDown={event => {
+            if (event.target === event.currentTarget && !submitting) {
+              setConfirming(false)
+            }
+          }}
+        >
+          <motion.div
+            ref={confirmationRef}
+            initial={reducedMotion ? false : { opacity: 0, y: 16, scale: 0.98 }}
+            animate={{ opacity: 1, y: 0, scale: 1 }}
+            exit={reducedMotion ? undefined : { opacity: 0, y: 10, scale: 0.985 }}
+            transition={{ duration: reducedMotion ? 0 : MOTION.duration.route, ease: MOTION.ease }}
+          >
             <p>CONFIRM SAFE OTA UPDATE</p>
-            <h4>Install firmware {latest?.version}?</h4>
+            <h4 id={confirmationTitleId}>Install firmware {latest?.version}?</h4>
             <span>
               The monitor will verify the file and write only the inactive OTA
               partition before rebooting.
@@ -212,9 +283,10 @@ export function FirmwareControls({ device, liveUpdate, initialError = '' }) {
                 {submitting ? 'Requesting…' : 'Approve update'}
               </button>
             </footer>
-          </div>
-        </div>
+          </motion.div>
+        </motion.div>
       )}
+      </AnimatePresence>
     </section>
   )
 }

@@ -9,10 +9,10 @@
 #include <algorithm>
 
 #include "FirmwareConfig.h"
+#include "HttpTransport.h"
 #include "OtaPolicy.h"
-
-extern const char* serverUrl;
-extern const char* deviceApiKey;
+#include "ProvisioningManager.h"
+#include "ProvisioningPolicy.h"
 
 namespace {
 bool jsonString(const String& json, const char* key, char* output,
@@ -67,42 +67,23 @@ bool jsonUnsigned(const String& json, const char* key, uint32_t& output) {
   return end != json.c_str() + position;
 }
 
-bool isPrivateHttpUrl(const String& url) {
-  if (!url.startsWith("http://")) return false;
-  String host = url.substring(7);
-  const int separator = host.indexOf('/');
-  if (separator >= 0) host = host.substring(0, separator);
-  const int port = host.indexOf(':');
-  if (port >= 0) host = host.substring(0, port);
-  if (host == "localhost" || host.startsWith("127.") ||
-      host.startsWith("10.") || host.startsWith("192.168.")) {
+bool jsonOptionalString(const String& json, const char* key, char* output,
+                        size_t outputSize) {
+  const String marker = String("\"") + key + "\"";
+  const int position = json.indexOf(marker);
+  if (position < 0) return false;
+  const int separator = json.indexOf(':', position + marker.length());
+  if (separator < 0) return false;
+  int valueStart = separator + 1;
+  while (valueStart < static_cast<int>(json.length()) &&
+         isspace(static_cast<unsigned char>(json[valueStart]))) {
+    ++valueStart;
+  }
+  if (json.substring(valueStart).startsWith("null")) {
+    if (outputSize > 0) output[0] = '\0';
     return true;
   }
-  if (host.startsWith("172.")) {
-    const int dot = host.indexOf('.', 4);
-    const int second = host.substring(4, dot).toInt();
-    return second >= 16 && second <= 31;
-  }
-  return false;
-}
-
-bool beginHttp(HTTPClient& http, WiFiClient& plain,
-               NetworkClientSecure& secure, const String& url) {
-  http.setConnectTimeout(FirmwareConfig::OTA_NETWORK_TIMEOUT_MS);
-  http.setTimeout(FirmwareConfig::OTA_NETWORK_TIMEOUT_MS);
-  http.setFollowRedirects(HTTPC_DISABLE_FOLLOW_REDIRECTS);
-  if (url.startsWith("https://")) {
-    if (FirmwareConfig::OTA_ROOT_CA_PEM[0] == '\0') return false;
-    secure.setCACert(FirmwareConfig::OTA_ROOT_CA_PEM);
-    secure.setHandshakeTimeout(
-        (FirmwareConfig::OTA_NETWORK_TIMEOUT_MS + 999) / 1000);
-    return http.begin(secure, url);
-  }
-  if (!FirmwareConfig::ALLOW_INSECURE_LOCAL_OTA ||
-      !isPrivateHttpUrl(url)) {
-    return false;
-  }
-  return http.begin(plain, url);
+  return jsonString(json, key, output, outputSize);
 }
 
 void digestHex(const unsigned char* digest, char* output) {
@@ -119,24 +100,48 @@ bool OtaManager::begin() {
 }
 
 String OtaManager::apiBaseUrl() const {
-  String base(serverUrl);
-  const int endpoint = base.indexOf("/api/device/readings");
-  if (endpoint >= 0) base.remove(endpoint);
-  while (base.endsWith("/")) base.remove(base.length() - 1);
-  return base;
+  char serverUrl[192];
+  char ignoredKey[97];
+  if (!provisioningManager.copyCredentials(
+          serverUrl, sizeof(serverUrl), ignoredKey, sizeof(ignoredKey))) {
+    return "";
+  }
+  char origin[192];
+  if (!ProvisioningPolicy::telemetryApiOrigin(
+          serverUrl, origin, sizeof(origin))) {
+    return "";
+  }
+  return String(origin);
 }
 
 bool OtaManager::checkPending(PendingUpdate& update, bool& hasUpdate) {
   hasUpdate = false;
   const String url = apiBaseUrl() + "/api/device/firmware/pending";
+  if (url.startsWith("/")) return false;
+  char ignoredUrl[192];
+  char apiKey[97];
+  if (!provisioningManager.copyCredentials(
+          ignoredUrl, sizeof(ignoredUrl), apiKey, sizeof(apiKey))) {
+    return false;
+  }
   HTTPClient http;
   WiFiClient plain;
   NetworkClientSecure secure;
-  if (!beginHttp(http, plain, secure, url)) return false;
-  http.addHeader("X-Device-API-Key", deviceApiKey);
+  if (!HttpTransport::begin(
+          http, plain, secure, url, FirmwareConfig::OTA_NETWORK_TIMEOUT_MS,
+          FirmwareConfig::SERVER_ROOT_CA_PEM,
+          FirmwareConfig::ALLOW_INSECURE_LOCAL_API)) {
+    return false;
+  }
+  http.addHeader("X-Device-API-Key", apiKey);
   const int status = http.GET();
   if (status != 200) {
     http.end();
+    if (status == 401) {
+      Serial.println(
+          "[auth] firmware check rejected credentials; returning to setup");
+      provisioningManager.requestFactoryReset();
+    }
     return false;
   }
   const String body = http.getString();
@@ -148,8 +153,17 @@ bool OtaManager::checkPending(PendingUpdate& update, bool& hasUpdate) {
       !jsonString(body, "sha256", update.sha256, sizeof(update.sha256)) ||
       !jsonString(body, "hardware_model", update.hardware,
                   sizeof(update.hardware)) ||
+      !jsonOptionalString(body, "minimum_current_version",
+                          update.minimumCurrentVersion,
+                          sizeof(update.minimumCurrentVersion)) ||
       !jsonString(body, "download_url", update.downloadUrl,
                   sizeof(update.downloadUrl))) {
+    return false;
+  }
+  if (!OtaPolicy::validSemver(update.version) ||
+      !OtaPolicy::validSha256(update.sha256) ||
+      (update.minimumCurrentVersion[0] != '\0' &&
+       !OtaPolicy::validSemver(update.minimumCurrentVersion))) {
     return false;
   }
   hasUpdate = true;
@@ -158,14 +172,31 @@ bool OtaManager::checkPending(PendingUpdate& update, bool& hasUpdate) {
 
 bool OtaManager::pollPrimaryAlert() {
   const String url = apiBaseUrl() + "/api/device/alerts/primary";
+  if (url.startsWith("/")) return false;
+  char ignoredUrl[192];
+  char apiKey[97];
+  if (!provisioningManager.copyCredentials(
+          ignoredUrl, sizeof(ignoredUrl), apiKey, sizeof(apiKey))) {
+    return false;
+  }
   HTTPClient http;
   WiFiClient plain;
   NetworkClientSecure secure;
-  if (!beginHttp(http, plain, secure, url)) return false;
-  http.addHeader("X-Device-API-Key", deviceApiKey);
+  if (!HttpTransport::begin(
+          http, plain, secure, url, FirmwareConfig::OTA_NETWORK_TIMEOUT_MS,
+          FirmwareConfig::SERVER_ROOT_CA_PEM,
+          FirmwareConfig::ALLOW_INSECURE_LOCAL_API)) {
+    return false;
+  }
+  http.addHeader("X-Device-API-Key", apiKey);
   const int status = http.GET();
   if (status != 200) {
     http.end();
+    if (status == 401) {
+      Serial.println(
+          "[auth] alert check rejected credentials; returning to setup");
+      provisioningManager.requestFactoryReset();
+    }
     return false;
   }
   const String body = http.getString();
@@ -186,12 +217,24 @@ bool OtaManager::reportStatus(uint32_t updateId, const char* state,
                               const char* installedVersion) {
   const String url =
       apiBaseUrl() + "/api/device/firmware/" + String(updateId) + "/status";
+  if (url.startsWith("/")) return false;
+  char ignoredUrl[192];
+  char apiKey[97];
+  if (!provisioningManager.copyCredentials(
+          ignoredUrl, sizeof(ignoredUrl), apiKey, sizeof(apiKey))) {
+    return false;
+  }
   HTTPClient http;
   WiFiClient plain;
   NetworkClientSecure secure;
-  if (!beginHttp(http, plain, secure, url)) return false;
+  if (!HttpTransport::begin(
+          http, plain, secure, url, FirmwareConfig::OTA_NETWORK_TIMEOUT_MS,
+          FirmwareConfig::SERVER_ROOT_CA_PEM,
+          FirmwareConfig::ALLOW_INSECURE_LOCAL_API)) {
+    return false;
+  }
   http.addHeader("Content-Type", "application/json");
-  http.addHeader("X-Device-API-Key", deviceApiKey);
+  http.addHeader("X-Device-API-Key", apiKey);
 
   char body[520];
   const int length = snprintf(
@@ -300,12 +343,25 @@ bool OtaManager::downloadAndInstall(const PendingUpdate& update) {
                         "Approved update");
 
   const String downloadUrl(update.downloadUrl);
+  char ignoredUrl[192];
+  char apiKey[97];
+  if (!provisioningManager.copyCredentials(
+          ignoredUrl, sizeof(ignoredUrl), apiKey, sizeof(apiKey))) {
+    deviceState.updateOta(OtaState::FAILED, 0, update.version,
+                          "Credentials unavailable");
+    inProgress_ = false;
+    return false;
+  }
   HTTPClient http;
   WiFiClient plain;
   NetworkClientSecure secure;
   const char* headerKeys[] = {"Content-Type", "X-Firmware-SHA256"};
   http.collectHeaders(headerKeys, 2);
-  if (!beginHttp(http, plain, secure, downloadUrl)) {
+  if (!HttpTransport::begin(
+          http, plain, secure, downloadUrl,
+          FirmwareConfig::OTA_NETWORK_TIMEOUT_MS,
+          FirmwareConfig::SERVER_ROOT_CA_PEM,
+          FirmwareConfig::ALLOW_INSECURE_LOCAL_API)) {
     deferFailure(update.id, "UNSAFE_TRANSPORT",
                  "OTA requires HTTPS with a configured CA or an allowed private LAN URL.");
     deviceState.updateOta(OtaState::FAILED, 0, update.version,
@@ -313,7 +369,7 @@ bool OtaManager::downloadAndInstall(const PendingUpdate& update) {
     inProgress_ = false;
     return false;
   }
-  http.addHeader("X-Device-API-Key", deviceApiKey);
+  http.addHeader("X-Device-API-Key", apiKey);
   const int status = http.GET();
   if (status != 200) {
     http.end();
@@ -424,8 +480,16 @@ bool OtaManager::downloadAndInstall(const PendingUpdate& update) {
 
   deviceState.updateOta(OtaState::VERIFYING, 82, update.version,
                         "Verifying SHA-256");
-  reportStatus(update.id, "VERIFYING", 82, nullptr,
-               "Verifying file size and SHA-256.");
+  if (!reportStatus(update.id, "VERIFYING", 82, nullptr,
+                    "Verifying file size and SHA-256.")) {
+    Update.abort();
+    deferFailure(update.id, "STATUS_SYNC_FAILED",
+                 "Verification stopped because server state could not be synchronized.");
+    deviceState.updateOta(OtaState::FAILED, 0, update.version,
+                          "Server sync failed");
+    inProgress_ = false;
+    return false;
+  }
   char actualChecksum[65];
   digestHex(digest, actualChecksum);
   if (!OtaPolicy::secureEquals(update.sha256, actualChecksum)) {
@@ -441,8 +505,17 @@ bool OtaManager::downloadAndInstall(const PendingUpdate& update) {
 
   deviceState.updateOta(OtaState::INSTALLING, 92, update.version,
                         "Finalizing image");
-  reportStatus(update.id, "INSTALLING", 92, nullptr,
-               "Checksum verified; finalizing the inactive partition.");
+  if (!reportStatus(
+          update.id, "INSTALLING", 92, nullptr,
+          "Checksum verified; finalizing the inactive partition.")) {
+    Update.abort();
+    deferFailure(update.id, "STATUS_SYNC_FAILED",
+                 "Installation stopped because server state could not be synchronized.");
+    deviceState.updateOta(OtaState::FAILED, 0, update.version,
+                          "Server sync failed");
+    inProgress_ = false;
+    return false;
+  }
   preferences_.putUInt("result_id", update.id);
   preferences_.putString("result", "await_reboot");
   preferences_.putString("target", update.version);
@@ -504,7 +577,12 @@ void OtaManager::tick(const DeviceSnapshot& snapshot) {
                           "Firmware current");
     return;
   }
-  if (strcmp(update.hardware, FirmwareConfig::HARDWARE_MODEL) != 0 ||
+  if (!OtaPolicy::validSemver(FirmwareConfig::VERSION) ||
+      !OtaPolicy::validSemver(update.version) ||
+      strcmp(update.hardware, FirmwareConfig::HARDWARE_MODEL) != 0 ||
+      (update.minimumCurrentVersion[0] != '\0' &&
+       OtaPolicy::compareSemver(FirmwareConfig::VERSION,
+                                update.minimumCurrentVersion) < 0) ||
       OtaPolicy::compareSemver(update.version, FirmwareConfig::VERSION) <= 0) {
     deferFailure(update.id, "INCOMPATIBLE_RELEASE",
                  "The approved release was incompatible or not newer.");

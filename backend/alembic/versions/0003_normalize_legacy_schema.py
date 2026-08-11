@@ -3,10 +3,11 @@
 Revision ID: 0003_normalize_legacy_schema
 Revises: 0002_phase2_device_fields
 """
-from alembic import op
 import os
+
 import sqlalchemy as sa
 
+from alembic import op
 
 revision = "0003_normalize_legacy_schema"
 down_revision = "0002_phase2_device_fields"

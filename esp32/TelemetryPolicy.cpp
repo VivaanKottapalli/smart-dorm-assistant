@@ -7,7 +7,13 @@ namespace TelemetryPolicy {
 
 UploadDisposition classifyHttpStatus(int32_t status) {
   if (status >= 200 && status < 300) return UploadDisposition::SUCCESS;
-  if (status == 401 || status == 403) {
+  // A 401 means the stored API key no longer identifies a device. This is the
+  // response produced after a device is deleted or its key is rotated, so the
+  // monitor must discard that identity and return to provisioning. A 403 means
+  // the known device is disabled and should retain its credentials while it
+  // waits for an owner to re-enable it.
+  if (status == 401) return UploadDisposition::CREDENTIALS_REVOKED;
+  if (status == 403) {
     return UploadDisposition::AUTHENTICATION_PAUSE;
   }
   if (status == 408 || status == 425 || status == 429 || status >= 500 ||
@@ -44,7 +50,7 @@ uint32_t crc32(const uint8_t* data, size_t length) {
   for (size_t i = 0; i < length; ++i) {
     crc ^= data[i];
     for (uint8_t bit = 0; bit < 8; ++bit) {
-      const uint32_t mask = -(crc & 1U);
+      const uint32_t mask = 0U - (crc & 1U);
       crc = (crc >> 1U) ^ (0xEDB88320UL & mask);
     }
   }

@@ -51,7 +51,12 @@ class FirmwareUpdateRequest(BaseModel):
 class DeviceFirmwareReport(BaseModel):
     state: FirmwareUpdateState
     progress_percent: float | None = Field(default=None, ge=0, le=100)
-    failure_code: str | None = Field(default=None, min_length=1, max_length=64)
+    failure_code: str | None = Field(
+        default=None,
+        min_length=2,
+        max_length=64,
+        pattern=r"^[A-Z0-9_]+$",
+    )
     message: str | None = Field(default=None, max_length=240)
     installed_version: str | None = Field(default=None, min_length=5, max_length=32)
 

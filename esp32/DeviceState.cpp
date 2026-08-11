@@ -142,11 +142,20 @@ void DeviceStateStore::updateHeartbeat(uint32_t uptimeSeconds,
 }
 
 void DeviceStateStore::setProvisioning(ProvisioningState state,
-                                       const char* setupSsid) {
+                                       const char* setupSsid,
+                                       const char* setupPassword,
+                                       const char* setupMessage) {
   if (xSemaphoreTake(mutex_, pdMS_TO_TICKS(20)) != pdTRUE) return;
   state_.provisioningState = state;
   if (setupSsid != nullptr) {
     copyText(state_.setupSsid, sizeof(state_.setupSsid), setupSsid);
+  }
+  if (setupPassword != nullptr) {
+    copyText(state_.setupPassword, sizeof(state_.setupPassword),
+             setupPassword);
+  }
+  if (setupMessage != nullptr) {
+    copyText(state_.setupMessage, sizeof(state_.setupMessage), setupMessage);
   }
   xSemaphoreGive(mutex_);
 }

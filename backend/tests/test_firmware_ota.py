@@ -1,8 +1,19 @@
 import hashlib
 
+import pytest
+
 from app.config import settings
 from app.database import SessionLocal
 from app.models import FirmwareRelease
+from app.services.firmware import parse_semver
+
+
+def test_semver_precedence_and_validation():
+    assert parse_semver("2.1.0") > parse_semver("2.1.0-beta.10")
+    assert parse_semver("2.1.0-beta.10") > parse_semver("2.1.0-beta.2")
+    assert parse_semver("2.1.0-beta.2") > parse_semver("2.1.0-beta.1")
+    with pytest.raises(ValueError):
+        parse_semver("2.1.0-beta.01")
 
 
 def register(client, username="ota", email="ota@example.com"):

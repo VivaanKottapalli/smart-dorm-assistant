@@ -2,13 +2,15 @@ import { useEffect, useId, useRef, useState } from 'react'
 import { createPortal } from 'react-dom'
 import { AnimatePresence, motion } from 'framer-motion'
 import { getApiErrorMessage } from '../api'
+import { useReducedMotion } from '../hooks/useReducedMotion'
+import { MOTION } from '../motion/tokens'
 
 const FOCUSABLE =
   'button:not([disabled]), input:not([disabled]), select:not([disabled]), [href], [tabindex]:not([tabindex="-1"])'
 const INITIAL_FOCUS =
   'input:not([disabled]), select:not([disabled]), button:not(.device-modal__close):not([disabled]), [href]'
 
-function ModalFrame({
+export function ModalFrame({
   open,
   onClose,
   eyebrow,
@@ -18,6 +20,7 @@ function ModalFrame({
   dismissible = true,
   size = 'standard'
 }) {
+  const reducedMotion = useReducedMotion()
   const titleId = useId()
   const descriptionId = useId()
   const panelRef = useRef(null)
@@ -76,10 +79,10 @@ function ModalFrame({
       {open && (
         <motion.div
           className="device-modal-backdrop"
-          initial={{ opacity: 0 }}
+          initial={{ opacity: reducedMotion ? 1 : 0 }}
           animate={{ opacity: 1 }}
-          exit={{ opacity: 0 }}
-          transition={{ duration: 0.2 }}
+          exit={{ opacity: reducedMotion ? 1 : 0 }}
+          transition={{ duration: reducedMotion ? 0 : MOTION.duration.fast }}
           onMouseDown={event => {
             if (dismissible && event.target === event.currentTarget) onClose()
           }}
@@ -91,10 +94,17 @@ function ModalFrame({
             aria-modal="true"
             aria-labelledby={titleId}
             aria-describedby={description ? descriptionId : undefined}
-            initial={{ opacity: 0, y: 24, scale: 0.975 }}
+            initial={reducedMotion
+              ? { opacity: 1 }
+              : { opacity: 0, y: 24, scale: 0.975 }}
             animate={{ opacity: 1, y: 0, scale: 1 }}
-            exit={{ opacity: 0, y: 12, scale: 0.985 }}
-            transition={{ duration: 0.28, ease: [0.22, 1, 0.36, 1] }}
+            exit={reducedMotion
+              ? { opacity: 1 }
+              : { opacity: 0, y: 12, scale: 0.985 }}
+            transition={{
+              duration: reducedMotion ? 0 : MOTION.duration.route,
+              ease: MOTION.ease
+            }}
           >
             <header className="device-modal__header">
               <div>
@@ -119,168 +129,6 @@ function ModalFrame({
       )}
     </AnimatePresence>,
     document.body
-  )
-}
-
-export function AddDeviceModal({ open, onClose, onCreate }) {
-  const [name, setName] = useState('')
-  const [location, setLocation] = useState('')
-  const [deviceType, setDeviceType] = useState('ESP32')
-  const [fieldErrors, setFieldErrors] = useState({})
-  const [requestError, setRequestError] = useState('')
-  const [saving, setSaving] = useState(false)
-
-  const resetForm = () => {
-    setName('')
-    setLocation('')
-    setDeviceType('ESP32')
-    setFieldErrors({})
-    setRequestError('')
-    setSaving(false)
-  }
-
-  const closeModal = () => {
-    if (saving) return
-    resetForm()
-    onClose()
-  }
-
-  const handleSubmit = async event => {
-    event.preventDefault()
-    const errors = {}
-    if (!name.trim()) errors.name = 'Enter a name for this monitor.'
-    if (!location.trim()) errors.location = 'Enter the room or location.'
-    if (!deviceType) errors.deviceType = 'Choose a device type.'
-    setFieldErrors(errors)
-    setRequestError('')
-    if (Object.keys(errors).length > 0) return
-
-    setSaving(true)
-    try {
-      await onCreate({
-        name: name.trim(),
-        location: location.trim(),
-        device_type: deviceType
-      })
-      resetForm()
-    } catch (error) {
-      setRequestError(getApiErrorMessage(error))
-      setSaving(false)
-    }
-  }
-
-  return (
-    <ModalFrame
-      open={open}
-      onClose={closeModal}
-      eyebrow="NEW HARDWARE"
-      title="Add a Smart Dorm monitor"
-      description="Create the monitor here, then add its one-time key to your ESP32 firmware."
-      dismissible={!saving}
-    >
-      <form className="device-modal__form" onSubmit={handleSubmit} noValidate>
-        <label>
-          <span>Device Name</span>
-          <input
-            value={name}
-            onChange={event => setName(event.target.value)}
-            placeholder="Dorm Monitor"
-            maxLength={100}
-            autoComplete="off"
-            aria-invalid={Boolean(fieldErrors.name)}
-            aria-describedby={fieldErrors.name ? 'device-name-error' : undefined}
-          />
-          {fieldErrors.name && <small id="device-name-error">{fieldErrors.name}</small>}
-        </label>
-
-        <label>
-          <span>Location</span>
-          <input
-            value={location}
-            onChange={event => setLocation(event.target.value)}
-            placeholder="Room 214"
-            maxLength={200}
-            autoComplete="off"
-            aria-invalid={Boolean(fieldErrors.location)}
-            aria-describedby={fieldErrors.location ? 'device-location-error' : undefined}
-          />
-          {fieldErrors.location && <small id="device-location-error">{fieldErrors.location}</small>}
-        </label>
-
-        <label>
-          <span>Device Type</span>
-          <select
-            value={deviceType}
-            onChange={event => setDeviceType(event.target.value)}
-            aria-invalid={Boolean(fieldErrors.deviceType)}
-          >
-            <option value="ESP32">ESP32</option>
-          </select>
-          {fieldErrors.deviceType && <small>{fieldErrors.deviceType}</small>}
-        </label>
-
-        {requestError && <div className="device-modal__error" role="alert">{requestError}</div>}
-
-        <footer className="device-modal__actions">
-          <button type="button" className="device-secondary-action" onClick={closeModal} disabled={saving}>
-            Cancel
-          </button>
-          <button type="submit" className="device-primary-action" disabled={saving}>
-            {saving && <i className="device-button-spinner" aria-hidden="true" />}
-            <span>{saving ? 'Creating monitor…' : 'Create monitor'}</span>
-          </button>
-        </footer>
-      </form>
-    </ModalFrame>
-  )
-}
-
-export function DeviceKeyModal({ credentials, onDone }) {
-  const [copied, setCopied] = useState(false)
-  const [copyError, setCopyError] = useState('')
-
-  const handleDone = () => {
-    setCopied(false)
-    setCopyError('')
-    onDone()
-  }
-
-  const copyKey = async () => {
-    try {
-      await navigator.clipboard.writeText(credentials.apiKey)
-      setCopied(true)
-      setCopyError('')
-    } catch {
-      setCopyError('Copy failed. Select the key and copy it manually.')
-    }
-  }
-
-  return (
-    <ModalFrame
-      open={Boolean(credentials)}
-      onClose={handleDone}
-      eyebrow={credentials?.eyebrow || 'DEVICE CREATED'}
-      title={credentials?.title || 'Device created successfully'}
-      description={`${credentials?.name || 'Your monitor'} is ready to connect.`}
-      dismissible={false}
-    >
-      <div className="device-key-panel">
-        <span>Your device API key</span>
-        <code>{credentials?.apiKey}</code>
-        <p>
-          This key will only be shown once. Copy it now and add it to your ESP32 firmware.
-        </p>
-        {copyError && <div className="device-modal__error" role="alert">{copyError}</div>}
-        <footer className="device-modal__actions">
-          <button type="button" className="device-copy-action" onClick={copyKey}>
-            {copied ? '✓ Copied' : 'Copy key'}
-          </button>
-          <button type="button" className="device-primary-action" onClick={handleDone}>
-            Done
-          </button>
-        </footer>
-      </div>
-    </ModalFrame>
   )
 }
 
@@ -336,6 +184,7 @@ export function EditDeviceModal({ device, onClose, onSave }) {
             onChange={event => setName(event.target.value)}
             maxLength={100}
             autoComplete="off"
+            required
           />
         </label>
         <label>
@@ -345,6 +194,7 @@ export function EditDeviceModal({ device, onClose, onSave }) {
             onChange={event => setLocation(event.target.value)}
             maxLength={200}
             autoComplete="off"
+            required
           />
         </label>
         <label>
@@ -426,10 +276,10 @@ export function DeviceActionModal({ device, action, onClose, onConfirm }) {
   const content = {
     rotate: {
       eyebrow: 'SECURITY',
-      title: 'Rotate this API key?',
-      description: `The current key for ${device?.name || 'this monitor'} will stop working immediately.`,
-      copy: 'You will receive a new one-time key to copy into the ESP32 firmware.',
-      confirm: 'Rotate API key'
+      title: 'Reconfigure this monitor securely?',
+      description: `The current credential for ${device?.name || 'this monitor'} stays active until the physical monitor completes setup.`,
+      copy: 'A temporary setup code will open in the guided wizard. The permanent replacement key is sent only to the ESP32.',
+      confirm: 'Start secure reconfiguration'
     },
     disable: {
       eyebrow: 'DEVICE CONTROL',

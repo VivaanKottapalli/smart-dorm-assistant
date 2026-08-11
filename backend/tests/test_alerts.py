@@ -1,10 +1,11 @@
+import asyncio
 from datetime import timedelta
 from unittest.mock import AsyncMock
 
 from app.alert_types import AlertStatus, AlertType
 from app.database import SessionLocal
 from app.models import Alert, AlertPreference, Device
-from app.services.alerts import scan_offline_alerts
+from app.services.alerts import broadcast_alert_events, scan_offline_alerts
 from app.services.websockets import connection_manager
 from app.utils.datetime import utc_now
 
@@ -183,6 +184,34 @@ def test_offline_detection_and_recovery(client):
         db.commit()
     events = scan_offline_alerts()
     assert [event.event_type for event in events] == ["alert_resolved"]
+
+
+def test_offline_events_broadcast_after_scanner_session_closes(
+    client,
+    monkeypatch,
+):
+    headers = register(client)
+    device = create_device(client, headers)
+    set_rule(
+        client,
+        headers,
+        device["id"],
+        AlertType.DEVICE_OFFLINE.value,
+        minimum_violation_seconds=0,
+    )
+    with SessionLocal() as db:
+        stored = db.get(Device, device["id"])
+        stored.last_seen = utc_now() - timedelta(minutes=5)
+        db.commit()
+
+    events = scan_offline_alerts()
+    broadcast = AsyncMock()
+    monkeypatch.setattr(connection_manager, "broadcast_alert", broadcast)
+    asyncio.run(broadcast_alert_events(events))
+
+    broadcast.assert_awaited_once()
+    assert broadcast.await_args.args[0] == device["id"]
+    assert broadcast.await_args.args[1]["type"] == "alert_new"
 
 
 def test_alert_ownership_acknowledgement_and_unread(client):

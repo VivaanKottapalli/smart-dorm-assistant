@@ -3,9 +3,9 @@
 Revision ID: 0005_alerts
 Revises: 0004_telemetry_resilience
 """
-from alembic import op
 import sqlalchemy as sa
 
+from alembic import op
 
 revision = "0005_alerts"
 down_revision = "0004_telemetry_resilience"

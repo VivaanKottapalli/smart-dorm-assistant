@@ -1,11 +1,12 @@
-from app.schemas.auth import TokenResponse, UserCreate, UserLogin, UserPublic
 from app.schemas.alert import (
     AlertPreferencePublic,
     AlertPreferenceUpdate,
     AlertPublic,
     UnreadAlertCount,
 )
+from app.schemas.auth import TokenResponse, UserCreate, UserLogin, UserPublic
 from app.schemas.device import (
+    DeviceConfigurationStatus,
     DeviceCreate,
     DeviceCreated,
     DeviceKeyRotated,
@@ -22,6 +23,15 @@ from app.schemas.firmware import (
     PendingFirmwareResponse,
     PendingFirmwareUpdate,
 )
+from app.schemas.onboarding import (
+    OnboardingConnectionTest,
+    OnboardingCreate,
+    OnboardingSessionPublic,
+    ProvisioningExchangeRequest,
+    ProvisioningExchangeResponse,
+    ProvisioningProgressRequest,
+    ProvisioningProgressResponse,
+)
 from app.schemas.reading import (
     IngestAccepted,
     MetricSummary,
@@ -33,7 +43,14 @@ from app.schemas.reading import (
     TelemetryBatchRequest,
     TelemetryBatchResponse,
 )
-
+from app.schemas.sharing import (
+    DeviceInvitationCreate,
+    DeviceInvitationPublic,
+    DeviceMemberPublic,
+    DeviceMemberRoleUpdate,
+    DeviceSharingOverview,
+    SharingInvitationListItem,
+)
 
 __all__ = [
     "UserCreate",
@@ -41,6 +58,7 @@ __all__ = [
     "UserPublic",
     "TokenResponse",
     "DeviceCreate",
+    "DeviceConfigurationStatus",
     "DeviceUpdate",
     "DevicePublic",
     "DeviceCreated",
@@ -66,4 +84,17 @@ __all__ = [
     "DeviceFirmwareReport",
     "PendingFirmwareUpdate",
     "PendingFirmwareResponse",
+    "OnboardingCreate",
+    "OnboardingSessionPublic",
+    "ProvisioningExchangeRequest",
+    "ProvisioningExchangeResponse",
+    "ProvisioningProgressRequest",
+    "ProvisioningProgressResponse",
+    "OnboardingConnectionTest",
+    "DeviceInvitationCreate",
+    "DeviceInvitationPublic",
+    "DeviceMemberPublic",
+    "DeviceMemberRoleUpdate",
+    "DeviceSharingOverview",
+    "SharingInvitationListItem",
 ]

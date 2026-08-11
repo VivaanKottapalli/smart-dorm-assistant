@@ -53,13 +53,19 @@ def websocket_ticket(client, headers, device_id):
 
 
 def test_health(client):
-    assert client.get("/health").json() == {"status": "ok"}
+    response = client.get("/health")
+    assert response.json() == {"status": "ok"}
+    assert response.headers["x-content-type-options"] == "nosniff"
+    assert response.headers["x-frame-options"] == "DENY"
+    assert response.headers["referrer-policy"] == "no-referrer"
+    assert "camera=()" in response.headers["permissions-policy"]
     assert client.get("/ready").json() == {"status": "ready"}
 
 
 def test_registration_duplicate_login_and_invalid_login(client):
     registered = register(client)
     assert registered.status_code == 201
+    assert registered.headers["cache-control"] == "no-store"
     assert client.post("/auth/register", json={
         "username": "other", "email": "alice@example.com", "password": "password123"
     }).status_code == 409
@@ -75,6 +81,10 @@ def test_registration_duplicate_login_and_invalid_login(client):
     assert client.post("/auth/login", json={
         "email": "alice@example.com", "password": "wrongpass"
     }).status_code == 401
+    oversized = client.post("/auth/login", json={
+        "email": "alice@example.com", "password": "é" * 40
+    })
+    assert oversized.status_code == 422
 
 
 def test_protected_route_requires_token(client):
@@ -93,9 +103,11 @@ def test_device_creation_and_cross_user_access(client):
     alice = auth_header(register(client))
     device = create_device(client, alice)
     assert device.status_code == 201
+    assert device.headers["cache-control"] == "no-store"
     assert device.json()["api_key"].startswith("sda_")
     assert device.json()["device_type"] == "ESP32"
     assert device.json()["status"] == "never_connected"
+    assert device.json()["online_threshold_seconds"] == 30
     assert "api_key_hash" not in device.json()
     with SessionLocal() as db:
         stored = db.get(Device, device.json()["id"])
@@ -108,6 +120,34 @@ def test_device_creation_and_cross_user_access(client):
     denied = client.get(f"/devices/{device.json()['id']}", headers=bob)
     assert denied.status_code == 403
     assert denied.json()["error"]["code"] == "DEVICE_FORBIDDEN"
+
+
+def test_device_provisioning_credential_verification(client):
+    headers = auth_header(register(client))
+    created = create_device(client, headers).json()
+
+    verified = client.get(
+        "/api/device/config",
+        headers={"X-Device-API-Key": created["api_key"]},
+    )
+    assert verified.status_code == 200
+    assert verified.headers["cache-control"] == "no-store"
+    assert verified.json() == {
+        "device_id": created["id"],
+        "device_name": "Room Sensor",
+        "hardware_model": "esp32-generic",
+        "expected_reporting_interval_seconds": 5,
+    }
+    assert client.get(
+        "/api/device/config",
+        headers={"X-Device-API-Key": "sda_invalid_key_value"},
+    ).status_code == 401
+
+    client.post(f"/devices/{created['id']}/disable", headers=headers)
+    assert client.get(
+        "/api/device/config",
+        headers={"X-Device-API-Key": created["api_key"]},
+    ).status_code == 403
 
 
 def test_device_creation_validation_rename_and_delete(client):
@@ -176,6 +216,29 @@ def test_invalid_key_successful_ingestion_latest_and_stats(client):
     assert stats["temperature"] == {"avg": 72.0, "min": 72.0, "max": 72.0}
 
 
+def test_device_status_respects_reporting_interval(client):
+    headers = auth_header(register(client))
+    created = create_device(client, headers).json()
+    with SessionLocal() as db:
+        device = db.get(Device, created["id"])
+        device.expected_reporting_interval_seconds = 60
+        device.last_seen = datetime.now(timezone.utc) - timedelta(seconds=90)
+        db.commit()
+
+    public = client.get(f"/devices/{created['id']}", headers=headers).json()
+    assert public["online_threshold_seconds"] == 180
+    assert public["status"] == "online"
+
+    with SessionLocal() as db:
+        device = db.get(Device, created["id"])
+        device.last_seen = datetime.now(timezone.utc) - timedelta(seconds=181)
+        db.commit()
+
+    assert client.get(
+        f"/devices/{created['id']}", headers=headers
+    ).json()["status"] == "offline"
+
+
 def test_empty_device_history(client):
     headers = auth_header(register(client))
     device_id = create_device(client, headers).json()["id"]
@@ -219,6 +282,29 @@ def test_legacy_device_header_remains_compatible(client):
     assert response.json()["device_id"] == created["id"]
 
 
+def test_legacy_unprefixed_device_key_remains_compatible(client):
+    headers = auth_header(register(client))
+    created = create_device(client, headers).json()
+    legacy_key = "legacyDeviceKey_0123456789abcdefghijklmnop"
+
+    db = SessionLocal()
+    try:
+        device = db.get(Device, created["id"])
+        device.api_key_hash = hash_device_api_key(legacy_key)
+        device.api_key_prefix = None
+        db.commit()
+    finally:
+        db.close()
+
+    response = client.post(
+        "/ingest",
+        headers={"X-Device-Key": legacy_key},
+        json={"temperature": 71, "humidity": 45, "light": 300, "noise": 25},
+    )
+    assert response.status_code == 201
+    assert response.json()["device_id"] == created["id"]
+
+
 def test_rotate_disable_enable_and_cross_user_management(client):
     alice = auth_header(register(client))
     created = create_device(client, alice).json()
@@ -234,6 +320,7 @@ def test_rotate_disable_enable_and_cross_user_management(client):
 
     rotated = client.post(f"/devices/{device_id}/rotate-key", headers=alice)
     assert rotated.status_code == 200
+    assert rotated.headers["cache-control"] == "no-store"
     new_key = rotated.json()["api_key"]
     assert new_key.startswith("sda_")
     assert new_key != old_key

@@ -5,10 +5,9 @@ administrator role suitable for accepting executable firmware uploads.
 """
 import argparse
 import hashlib
-from pathlib import Path
 import shutil
 import sys
-
+from pathlib import Path
 
 BACKEND_ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(BACKEND_ROOT))

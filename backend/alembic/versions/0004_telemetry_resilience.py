@@ -3,9 +3,9 @@
 Revision ID: 0004_telemetry_resilience
 Revises: 0003_normalize_legacy_schema
 """
-from alembic import op
 import sqlalchemy as sa
 
+from alembic import op
 
 revision = "0004_telemetry_resilience"
 down_revision = "0003_normalize_legacy_schema"

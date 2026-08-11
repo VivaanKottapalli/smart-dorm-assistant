@@ -3186,7 +3186,7 @@
 .sd-impact__line {
   display: block;
   overflow: hidden;
-  padding-bottom: 0.08em;
+  padding-bottom: 0.18em;
 }
 
 .sd-impact__line > span {
@@ -3226,9 +3226,15 @@
   gap: 5px;
 }
 
-.sd-impact__signals span {
+.sd-impact__signals article > div > span {
   font-size: 13px;
   font-weight: 650;
+}
+
+.sd-impact__signals strong > span {
+  color: inherit;
+  font: inherit;
+  letter-spacing: inherit;
 }
 
 .sd-impact__signals small {
@@ -3913,7 +3919,13 @@
   }
 
   .sd-impact__signals article {
-    grid-template-columns: 76px 1fr;
+    grid-template-columns: 64px minmax(0, 1fr);
+    gap: 18px;
+    padding-block: 22px;
+  }
+
+  .sd-impact__signals strong {
+    font-size: 34px;
   }
 
   .sd-inside__copy h2,
@@ -4015,6 +4027,30 @@
   .sd-analytics-story__observations article {
     min-height: 110px;
   }
+}
+
+.sd-skip-link {
+  position: fixed;
+  z-index: 1200;
+  top: 12px;
+  left: 12px;
+  padding: 11px 15px;
+  transform: translateY(-160%);
+  border: 1px solid rgba(124, 159, 255, 0.5);
+  border-radius: var(--sd-radius-sm);
+  color: #07090c;
+  background: var(--sd-text);
+  font-size: 12px;
+  font-weight: 700;
+  transition: transform 160ms var(--sd-ease);
+}
+
+.sd-skip-link:focus {
+  transform: translateY(0);
+}
+
+#landing-main:focus {
+  outline: none;
 }
 
 @media (prefers-reduced-motion: reduce) {

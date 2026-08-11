@@ -175,4 +175,30 @@ describe('useDeviceWebSocket', () => {
       LIVE_RECONCILIATION_INTERVAL
     )
   })
+
+  it('delivers owner-authorized onboarding events', async () => {
+    const onOnboarding = vi.fn()
+    renderHook(() => useDeviceWebSocket({
+      deviceId: 12,
+      enabled: true,
+      onOnboarding
+    }))
+    await waitFor(() => expect(FakeWebSocket.instances).toHaveLength(1))
+    const socket = FakeWebSocket.instances[0]
+    act(() => {
+      socket.open()
+      socket.message({
+        type: 'onboarding.connected',
+        device_id: 12,
+        onboarding: {
+          session_id: 'setup-session',
+          status: 'connected'
+        }
+      })
+    })
+    expect(onOnboarding).toHaveBeenCalledWith(
+      { session_id: 'setup-session', status: 'connected' },
+      12
+    )
+  })
 })

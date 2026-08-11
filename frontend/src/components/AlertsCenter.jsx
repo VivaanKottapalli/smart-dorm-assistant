@@ -1,6 +1,14 @@
-import { useEffect, useMemo, useState } from 'react'
+import { useEffect, useMemo, useRef, useState } from 'react'
+import { createPortal } from 'react-dom'
+import { AnimatePresence, motion } from 'framer-motion'
 
+import { getApiErrorMessage } from '../api'
+import { useReducedMotion } from '../hooks/useReducedMotion'
+import { MOTION } from '../motion/tokens'
 import { ALERT_LABELS } from './alertLabels'
+
+const FOCUSABLE =
+  'button:not([disabled]), input:not([disabled]), select:not([disabled]), [href], [tabindex]:not([tabindex="-1"])'
 
 const LOW_RULES = new Set([
   'LOW_TEMPERATURE',
@@ -33,10 +41,12 @@ function RuleRow({ preference, onSave }) {
   const [draft, setDraft] = useState(preference)
   const [saving, setSaving] = useState(false)
   const [saved, setSaved] = useState(false)
+  const [error, setError] = useState('')
 
   const setValue = (field, value) => {
     setDraft(current => ({ ...current, [field]: value }))
     setSaved(false)
+    setError('')
   }
 
   const save = async () => {
@@ -53,6 +63,8 @@ function RuleRow({ preference, onSave }) {
         in_app_notification_enabled: Boolean(draft.in_app_notification_enabled)
       })
       setSaved(true)
+    } catch (saveError) {
+      setError(getApiErrorMessage(saveError))
     } finally {
       setSaving(false)
     }
@@ -166,6 +178,7 @@ function RuleRow({ preference, onSave }) {
           {saving ? 'Saving…' : saved ? 'Saved' : 'Save rule'}
         </button>
       </footer>
+      {error && <p className="alert-rule-error" role="alert">{error}</p>}
     </article>
   )
 }
@@ -183,17 +196,61 @@ export function AlertsCenter({
   onOpenDevice,
   onSavePreference
 }) {
+  const reducedMotion = useReducedMotion()
   const [view, setView] = useState('alerts')
   const [filter, setFilter] = useState('active')
+  const [actionError, setActionError] = useState('')
+  const [pendingAction, setPendingAction] = useState('')
+  const panelRef = useRef(null)
+  const onCloseRef = useRef(onClose)
+  const closePanel = () => {
+    setActionError('')
+    setPendingAction('')
+    onClose()
+  }
+
+  useEffect(() => {
+    onCloseRef.current = closePanel
+  })
 
   useEffect(() => {
     if (!open) return undefined
-    const closeOnEscape = event => {
-      if (event.key === 'Escape') onClose()
+    const previouslyFocused = document.activeElement
+    const previousOverflow = document.body.style.overflow
+    document.body.style.overflow = 'hidden'
+    const focusFrame = window.requestAnimationFrame(() => {
+      panelRef.current?.querySelector('button')?.focus()
+    })
+
+    const handleKeyDown = event => {
+      if (event.key === 'Escape') {
+        event.preventDefault()
+        onCloseRef.current()
+        return
+      }
+      if (event.key !== 'Tab') return
+      const focusable = [
+        ...(panelRef.current?.querySelectorAll(FOCUSABLE) || [])
+      ]
+      if (focusable.length === 0) return
+      const first = focusable[0]
+      const last = focusable[focusable.length - 1]
+      if (event.shiftKey && document.activeElement === first) {
+        event.preventDefault()
+        last.focus()
+      } else if (!event.shiftKey && document.activeElement === last) {
+        event.preventDefault()
+        first.focus()
+      }
     }
-    window.addEventListener('keydown', closeOnEscape)
-    return () => window.removeEventListener('keydown', closeOnEscape)
-  }, [open, onClose])
+    document.addEventListener('keydown', handleKeyDown)
+    return () => {
+      window.cancelAnimationFrame(focusFrame)
+      document.removeEventListener('keydown', handleKeyDown)
+      document.body.style.overflow = previousOverflow
+      previouslyFocused?.focus?.()
+    }
+  }, [open])
 
   const visibleAlerts = useMemo(() => alerts.filter(alert => (
     filter === 'resolved'
@@ -201,24 +258,48 @@ export function AlertsCenter({
       : alert.status !== 'RESOLVED'
   )), [alerts, filter])
 
-  if (!open) return null
+  const runAction = async (key, action) => {
+    setPendingAction(key)
+    setActionError('')
+    try {
+      await action()
+    } catch (error) {
+      setActionError(getApiErrorMessage(error))
+    } finally {
+      setPendingAction('')
+    }
+  }
 
-  return (
-    <div className="alerts-overlay" onMouseDown={event => {
-      if (event.target === event.currentTarget) onClose()
-    }}>
-      <aside
+  return createPortal(
+    <AnimatePresence>
+    {open && (
+    <motion.div
+      className="alerts-overlay"
+      initial={reducedMotion ? false : { opacity: 0 }}
+      animate={{ opacity: 1 }}
+      exit={reducedMotion ? undefined : { opacity: 0 }}
+      transition={{ duration: reducedMotion ? 0 : MOTION.duration.fast }}
+      onMouseDown={event => {
+        if (event.target === event.currentTarget) closePanel()
+      }}
+    >
+      <motion.aside
         className="alerts-center"
+        ref={panelRef}
         role="dialog"
         aria-modal="true"
         aria-label="Notifications and alert settings"
+        initial={reducedMotion ? false : { opacity: 0, x: 24, scale: 0.99 }}
+        animate={{ opacity: 1, x: 0, scale: 1 }}
+        exit={reducedMotion ? undefined : { opacity: 0, x: 18, scale: 0.99 }}
+        transition={{ duration: reducedMotion ? 0 : MOTION.duration.route, ease: MOTION.ease }}
       >
         <header className="alerts-center-header">
           <div>
             <p>SMART DORM / NOTIFICATIONS</p>
             <h2>{view === 'alerts' ? 'Alert center' : 'Alert rules'}</h2>
           </div>
-          <button type="button" onClick={onClose} aria-label="Close alerts">×</button>
+          <button type="button" onClick={closePanel} aria-label="Close alerts">×</button>
         </header>
 
         <nav className="alerts-center-tabs">
@@ -238,7 +319,16 @@ export function AlertsCenter({
           </button>
         </nav>
 
+        <AnimatePresence mode="wait" initial={false}>
         {view === 'alerts' ? (
+          <motion.div
+            className="alerts-view"
+            key="alerts"
+            initial={reducedMotion ? false : { opacity: 0, x: -10 }}
+            animate={{ opacity: 1, x: 0 }}
+            exit={reducedMotion ? undefined : { opacity: 0, x: 8 }}
+            transition={{ duration: reducedMotion ? 0 : MOTION.duration.fast, ease: MOTION.ease }}
+          >
           <>
             <div className="alerts-toolbar">
               <div>
@@ -257,16 +347,33 @@ export function AlertsCenter({
                   Resolved
                 </button>
               </div>
-              <button type="button" onClick={onMarkAllRead}>Mark all read</button>
+              <button
+                type="button"
+                onClick={() => runAction('read-all', onMarkAllRead)}
+                disabled={pendingAction === 'read-all' || alerts.every(alert => alert.read_at)}
+              >
+                {pendingAction === 'read-all' ? 'Marking…' : 'Mark all read'}
+              </button>
             </div>
 
             <div className="alerts-list">
+              {actionError && (
+                <div className="alerts-action-error" role="alert">
+                  {actionError}
+                </div>
+              )}
+              <AnimatePresence initial={false}>
               {visibleAlerts.map(alert => (
-                <article
+                <motion.article
                   className={`alert-item ${alert.status.toLowerCase()} ${
                     alert.read_at ? '' : 'unread'
                   }`}
                   key={alert.id}
+                  layout="position"
+                  initial={reducedMotion ? false : { opacity: 0, x: 18, scale: 0.99 }}
+                  animate={{ opacity: 1, x: 0, scale: 1 }}
+                  exit={reducedMotion ? undefined : { opacity: 0, x: 14, scale: 0.985 }}
+                  transition={{ duration: reducedMotion ? 0 : MOTION.duration.route, ease: MOTION.ease }}
                 >
                   <span className="alert-item-signal" />
                   <div>
@@ -281,34 +388,58 @@ export function AlertsCenter({
                       <div><dt>Threshold</dt><dd>{formatMetric(alert.threshold)}</dd></div>
                     </dl>
                     <footer>
-                      <button type="button" onClick={() => onOpenDevice(alert.device_id)}>
+                      <button type="button" onClick={() => {
+                        setActionError('')
+                        setPendingAction('')
+                        onOpenDevice(alert.device_id)
+                      }}>
                         Open device
                       </button>
                       {alert.status === 'ACTIVE' && (
                         <button
                           type="button"
                           className="primary"
-                          onClick={() => onAcknowledge(alert.id)}
+                          onClick={() => runAction(
+                            `ack-${alert.id}`,
+                            () => onAcknowledge(alert.id)
+                          )}
+                          disabled={pendingAction === `ack-${alert.id}`}
                         >
-                          Acknowledge
+                          {pendingAction === `ack-${alert.id}`
+                            ? 'Acknowledging…'
+                            : 'Acknowledge'}
                         </button>
                       )}
                       {alert.status === 'ACKNOWLEDGED' && <span>Acknowledged</span>}
                     </footer>
                   </div>
-                </article>
+                </motion.article>
               ))}
+              </AnimatePresence>
               {visibleAlerts.length === 0 && (
-                <div className="alerts-empty">
+                <motion.div
+                  className="alerts-empty"
+                  initial={reducedMotion ? false : { opacity: 0, scale: 0.985 }}
+                  animate={{ opacity: 1, scale: 1 }}
+                  transition={{ duration: reducedMotion ? 0 : MOTION.duration.route, ease: MOTION.ease }}
+                >
                   <span>✓</span>
                   <h3>No {filter} alerts</h3>
                   <p>New device conditions will appear here without duplicating every reading.</p>
-                </div>
+                </motion.div>
               )}
             </div>
           </>
+          </motion.div>
         ) : (
-          <div className="alert-settings">
+          <motion.div
+            className="alert-settings"
+            key="settings"
+            initial={reducedMotion ? false : { opacity: 0, x: 10 }}
+            animate={{ opacity: 1, x: 0 }}
+            exit={reducedMotion ? undefined : { opacity: 0, x: -8 }}
+            transition={{ duration: reducedMotion ? 0 : MOTION.duration.fast, ease: MOTION.ease }}
+          >
             <section className="browser-permission-card">
               <div>
                 <strong>Browser notifications while this app is open</strong>
@@ -319,9 +450,13 @@ export function AlertsCenter({
               </div>
               <button
                 type="button"
-                onClick={onRequestBrowserPermission}
+                onClick={() => runAction(
+                  'browser-permission',
+                  onRequestBrowserPermission
+                )}
                 disabled={notificationPermission === 'denied' ||
-                  notificationPermission === 'unsupported'}
+                  notificationPermission === 'unsupported' ||
+                  pendingAction === 'browser-permission'}
               >
                 {notificationPermission === 'granted'
                   ? 'Enabled'
@@ -339,7 +474,7 @@ export function AlertsCenter({
             </div>
             {preferences.map(preference => (
               <RuleRow
-                key={preference.id}
+                key={`${preference.id}-${preference.updated_at}`}
                 preference={preference}
                 onSave={onSavePreference}
               />
@@ -350,9 +485,13 @@ export function AlertsCenter({
                 <p>Alert thresholds are scoped to an individual device.</p>
               </div>
             )}
-          </div>
+          </motion.div>
         )}
-      </aside>
-    </div>
+        </AnimatePresence>
+      </motion.aside>
+    </motion.div>
+    )}
+    </AnimatePresence>,
+    document.body
   )
 }

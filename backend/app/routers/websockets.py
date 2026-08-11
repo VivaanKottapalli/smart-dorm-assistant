@@ -5,10 +5,9 @@ from sqlalchemy.orm import Session
 
 from app.config import settings
 from app.dependencies import get_db
-from app.models import Device
+from app.models import Device, DeviceMembership
 from app.security import decode_websocket_ticket
 from app.services.websockets import connection_manager
-
 
 logger = logging.getLogger("smart_dorm.websockets")
 router = APIRouter(tags=["WebSockets"])
@@ -54,7 +53,16 @@ async def device_readings_socket(
     if device is None:
         await _reject(websocket, WS_NOT_FOUND, "Device not found")
         return
-    if device.owner_id != claims["user_id"]:
+    has_membership = (
+        db.query(DeviceMembership.id)
+        .filter(
+            DeviceMembership.device_id == device_id,
+            DeviceMembership.user_id == claims["user_id"],
+        )
+        .first()
+        is not None
+    )
+    if device.owner_id != claims["user_id"] and not has_membership:
         await _reject(websocket, WS_FORBIDDEN, "Device access denied")
         return
     if not device.is_enabled:

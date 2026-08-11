@@ -1,23 +1,22 @@
 import asyncio
+import logging
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
-import logging
 
-from sqlalchemy.orm import Session
+from sqlalchemy.orm import Session, joinedload
 
 from app.alert_types import (
+    DEFAULT_ALERT_RULES,
     AlertStatus,
     AlertType,
-    DEFAULT_ALERT_RULES,
 )
 from app.config import settings
 from app.database import SessionLocal
 from app.models import Alert, AlertPreference, Device, SensorReading, User
 from app.schemas import AlertPreferenceUpdate
-from app.services.devices import owned_device
+from app.services.devices import accessible_device_ids, manageable_device
 from app.services.websockets import connection_manager
 from app.utils.datetime import utc_now
-
 
 logger = logging.getLogger("smart_dorm.alerts")
 
@@ -26,6 +25,7 @@ logger = logging.getLogger("smart_dorm.alerts")
 class AlertEvent:
     event_type: str
     alert: Alert
+    payload: dict | None = None
 
 
 def _aware(value: datetime | None) -> datetime | None:
@@ -34,7 +34,12 @@ def _aware(value: datetime | None) -> datetime | None:
     return value.replace(tzinfo=timezone.utc)
 
 
-def ensure_alert_preferences(db: Session, device: Device) -> list[AlertPreference]:
+def ensure_alert_preferences(
+    db: Session,
+    device: Device,
+    *,
+    commit: bool = True,
+) -> list[AlertPreference]:
     existing = {
         AlertType(row.alert_type): row
         for row in db.query(AlertPreference)
@@ -54,7 +59,10 @@ def ensure_alert_preferences(db: Session, device: Device) -> list[AlertPreferenc
         existing[alert_type] = preference
         changed = True
     if changed:
-        db.commit()
+        if commit:
+            db.commit()
+        else:
+            db.flush()
     return sorted(existing.values(), key=lambda item: item.alert_type)
 
 
@@ -63,7 +71,7 @@ def list_alert_preferences(
     user: User,
     device_id: int,
 ) -> list[AlertPreference]:
-    device = owned_device(db, user, device_id)
+    device = manageable_device(db, user, device_id)
     return ensure_alert_preferences(db, device)
 
 
@@ -74,7 +82,7 @@ def update_alert_preference(
     alert_type: AlertType,
     data: AlertPreferenceUpdate,
 ) -> AlertPreference:
-    device = owned_device(db, user, device_id)
+    device = manageable_device(db, user, device_id)
     ensure_alert_preferences(db, device)
     preference = (
         db.query(AlertPreference)
@@ -382,10 +390,7 @@ def evaluate_reading_alerts(
         offline_preference,
         "recovered",
         0,
-        float(max(
-            settings.device_online_threshold_seconds,
-            device.expected_reporting_interval_seconds * 3,
-        )),
+        float(device.online_threshold_seconds),
         now,
     )
     if offline_event is not None:
@@ -467,11 +472,24 @@ def list_owned_alerts(
     device_id: int | None,
     limit: int,
 ) -> list[dict]:
-    query = db.query(Alert).join(Device).filter(Device.owner_id == user.id)
+    query = (
+        db.query(Alert)
+        .options(joinedload(Alert.device))
+        .join(Device)
+        .filter(
+            Device.id.in_(
+                accessible_device_ids(
+                    db,
+                    user,
+                    roles={"owner", "manager"},
+                )
+            )
+        )
+    )
     if status is not None:
         query = query.filter(Alert.status == status.value)
     if device_id is not None:
-        owned_device(db, user, device_id)
+        manageable_device(db, user, device_id)
         query = query.filter(Alert.device_id == device_id)
     alerts = query.order_by(
         Alert.last_triggered_at.desc(),
@@ -486,8 +504,7 @@ def owned_alert(db: Session, user: User, alert_id: int) -> Alert:
     alert = db.get(Alert, alert_id)
     if alert is None:
         raise AppError(404, "ALERT_NOT_FOUND", "The alert could not be found.")
-    if alert.device.owner_id != user.id:
-        raise AppError(403, "ALERT_FORBIDDEN", "You do not have access to this alert.")
+    manageable_device(db, user, alert.device_id)
     return alert
 
 
@@ -525,7 +542,11 @@ def mark_all_alerts_read(db: Session, user: User) -> int:
         db.query(Alert)
         .filter(
             Alert.device_id.in_(
-                db.query(Device.id).filter(Device.owner_id == user.id)
+                accessible_device_ids(
+                    db,
+                    user,
+                    roles={"owner", "manager"},
+                )
             ),
             Alert.read_at.is_(None),
         )
@@ -539,16 +560,25 @@ def unread_count(db: Session, user: User) -> int:
     return (
         db.query(Alert)
         .join(Device)
-        .filter(Device.owner_id == user.id, Alert.read_at.is_(None))
+        .filter(
+            Device.id.in_(
+                accessible_device_ids(
+                    db,
+                    user,
+                    roles={"owner", "manager"},
+                )
+            ),
+            Alert.read_at.is_(None),
+        )
         .count()
     )
 
 
 async def broadcast_alert_events(events: list[AlertEvent]) -> None:
     for event in events:
-        payload = alert_payload(event.alert)
+        payload = event.payload or alert_payload(event.alert)
         await connection_manager.broadcast_alert(
-            event.alert.device_id,
+            payload["device_id"],
             {
                 "type": event.event_type,
                 "alert": {
@@ -584,10 +614,7 @@ def scan_offline_alerts() -> list[AlertEvent]:
         )
         for device in devices:
             last_seen = _aware(device.last_seen)
-            grace_seconds = max(
-                settings.device_online_threshold_seconds,
-                device.expected_reporting_interval_seconds * 3,
-            )
+            grace_seconds = device.online_threshold_seconds
             age_seconds = max(0.0, (now - last_seen).total_seconds())
             event = evaluate_boolean_alert(
                 db,
@@ -599,9 +626,14 @@ def scan_offline_alerts() -> list[AlertEvent]:
                 evaluated_at=now,
             )
             if event is not None:
-                # Touch the relationship while the session is open.
-                _ = event.alert.device.name
                 events.append(event)
+        # Commits during later evaluations expire earlier ORM instances. Take
+        # immutable payload snapshots while this scanner-owned session is open
+        # so asynchronous broadcasting never dereferences detached objects.
+        events = [
+            AlertEvent(event.event_type, event.alert, alert_payload(event.alert))
+            for event in events
+        ]
     return events
 
 

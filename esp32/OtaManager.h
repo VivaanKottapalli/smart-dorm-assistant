@@ -18,6 +18,7 @@ class OtaManager {
     char version[20] = "";
     char sha256[65] = "";
     char hardware[65] = "";
+    char minimumCurrentVersion[20] = "";
     char downloadUrl[260] = "";
   };
 

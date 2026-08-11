@@ -20,3 +20,15 @@ class User(Base):
         cascade="all, delete-orphan",
         passive_deletes=True,
     )
+    onboarding_sessions = relationship(
+        "DeviceOnboardingSession",
+        back_populates="owner",
+        cascade="all, delete-orphan",
+        passive_deletes=True,
+    )
+    device_memberships = relationship(
+        "DeviceMembership",
+        back_populates="user",
+        cascade="all, delete-orphan",
+        passive_deletes=True,
+    )

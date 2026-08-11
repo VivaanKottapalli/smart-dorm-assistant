@@ -1,6 +1,7 @@
+import logging
+import re
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
-import logging
 from typing import Literal
 
 from sqlalchemy import func
@@ -11,9 +12,8 @@ from app.exceptions import AppError
 from app.models import Device, SensorReading, User
 from app.schemas import SensorData
 from app.security import hash_device_api_key
-from app.services.devices import owned_device
+from app.services.devices import accessible_device
 from app.utils.datetime import utc_now
-
 
 logger = logging.getLogger("smart_dorm.ingestion")
 HISTORY_RANGES = {
@@ -24,17 +24,31 @@ HISTORY_RANGES = {
 }
 EARLIEST_TRUSTED_CAPTURE = datetime(2020, 1, 1, tzinfo=timezone.utc)
 MAX_CAPTURE_CLOCK_SKEW = timedelta(minutes=5)
+MODERN_DEVICE_KEY_PATTERN = re.compile(r"^sda_[A-Za-z0-9_-]{12,92}$")
+# Devices provisioned before the one-time ``sda_`` key rollout used a
+# token_urlsafe value without a prefix. Keep those already-hashed credentials
+# usable during the v1 transition; newly issued and rotated keys remain modern.
+LEGACY_DEVICE_KEY_PATTERN = re.compile(r"^[A-Za-z0-9_-]{32,128}$")
 
 
 @dataclass(frozen=True)
 class IngestionResult:
     reading: SensorReading
     created: bool
+    onboarding_connected: bool = False
 
 
 def authenticate_device(db: Session, supplied_key: str | None) -> Device:
     if not supplied_key:
         logger.warning("invalid_device_ingestion reason=missing_key")
+        raise AppError(401, "INVALID_DEVICE_CREDENTIALS", "Invalid device credentials.")
+    key_pattern = (
+        MODERN_DEVICE_KEY_PATTERN
+        if supplied_key.startswith("sda_")
+        else LEGACY_DEVICE_KEY_PATTERN
+    )
+    if not key_pattern.fullmatch(supplied_key):
+        logger.warning("invalid_device_ingestion reason=invalid_key_format")
         raise AppError(401, "INVALID_DEVICE_CREDENTIALS", "Invalid device credentials.")
     key_hash = hash_device_api_key(supplied_key)
     device = db.query(Device).filter(Device.api_key_hash == key_hash).one_or_none()
@@ -135,6 +149,13 @@ def ingest_reading(db: Session, device: Device, data: SensorData) -> IngestionRe
     )
     _update_device_telemetry(device, data, now)
     db.add(reading)
+    from app.services.onboarding import mark_first_reading_connected
+
+    onboarding_connected = mark_first_reading_connected(
+        db,
+        device,
+        received_at=now,
+    )
     try:
         db.commit()
     except IntegrityError:
@@ -156,7 +177,7 @@ def ingest_reading(db: Session, device: Device, data: SensorData) -> IngestionRe
         raise
     db.refresh(reading)
     logger.debug("device_ingestion_succeeded device_id=%s", device.id)
-    return IngestionResult(reading, True)
+    return IngestionResult(reading, True, onboarding_connected)
 
 
 def _validate_range(from_time: datetime | None, to_time: datetime | None) -> None:
@@ -194,7 +215,7 @@ def list_readings(
     to_time: datetime | None,
     order: Literal["asc", "desc"],
 ) -> list[SensorReading]:
-    owned_device(db, user, device_id)
+    accessible_device(db, user, device_id)
     query = readings_query(db, device_id, from_time, to_time)
     ordering = (
         SensorReading.timestamp.asc()
@@ -212,7 +233,7 @@ def latest_reading(
     from_time: datetime | None = None,
     to_time: datetime | None = None,
 ) -> SensorReading | None:
-    owned_device(db, user, device_id)
+    accessible_device(db, user, device_id)
     return (
         readings_query(db, device_id, from_time, to_time)
         .order_by(SensorReading.timestamp.desc(), SensorReading.id.desc())
@@ -227,7 +248,7 @@ def reading_summary(
     from_time: datetime | None,
     to_time: datetime | None,
 ) -> dict:
-    owned_device(db, user, device_id)
+    accessible_device(db, user, device_id)
     query = readings_query(db, device_id, from_time, to_time)
     row = query.with_entities(
         func.count(SensorReading.id),

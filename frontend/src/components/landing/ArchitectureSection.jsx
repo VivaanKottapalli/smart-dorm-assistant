@@ -1,5 +1,8 @@
-import { motion } from 'framer-motion'
+import { useRef } from 'react'
+import { motion, useInView } from 'framer-motion'
 import { Container } from './Primitives'
+import { useReducedMotion } from '../../hooks/useReducedMotion'
+import { MaskedText } from '../../motion/MotionPrimitives'
 
 const nodes = [
   ['01', 'ESP32', 'ROOM SIGNALS', 'device'],
@@ -18,6 +21,10 @@ const capabilities = [
 ]
 
 export default function ArchitectureSection() {
+  const mapRef = useRef(null)
+  const mapVisible = useInView(mapRef, { amount: 0.12 })
+  const reducedMotion = useReducedMotion()
+
   return (
     <section className="sd-architecture" id="system-architecture">
       <Container>
@@ -31,14 +38,12 @@ export default function ArchitectureSection() {
           >
             THE DATA JOURNEY
           </motion.p>
-          <motion.h2
-            initial={{ clipPath: 'inset(0 0 100% 0)', y: 30 }}
-            whileInView={{ clipPath: 'inset(0 0 0% 0)', y: 0 }}
-            viewport={{ once: true, amount: 0.45 }}
-            transition={{ duration: 0.95, ease: [0.16, 1, 0.3, 1] }}
-          >
-            One reading.<br />Five trusted steps.
-          </motion.h2>
+          <MaskedText
+            as="h2"
+            lines={['One reading.', 'Five trusted steps.']}
+            ariaLabel="One reading. Five trusted steps."
+            amount={0.08}
+          />
           <motion.p
             initial={{ opacity: 0, filter: 'blur(8px)' }}
             whileInView={{ opacity: 1, filter: 'blur(0px)' }}
@@ -50,7 +55,7 @@ export default function ArchitectureSection() {
           </motion.p>
         </header>
 
-        <div className="sd-architecture__map">
+        <div className="sd-architecture__map" ref={mapRef}>
           <svg className="sd-architecture__paths" viewBox="0 0 1200 460" preserveAspectRatio="none" aria-hidden="true">
             {[
               'M124 238 C215 238 190 88 314 88',
@@ -66,9 +71,16 @@ export default function ArchitectureSection() {
                   viewport={{ once: true, amount: 0.4 }}
                   transition={{ duration: 0.9, delay: 0.18 + index * 0.16 }}
                 />
-                <circle className={`sd-architecture__packet packet-${index + 1}`} r="4">
-                  <animateMotion dur={`${3.6 + index * 0.35}s`} repeatCount="indefinite" path={path} />
-                </circle>
+                {mapVisible && !reducedMotion && (
+                  <circle className={`sd-architecture__packet packet-${index + 1}`} r="4">
+                    <animateMotion
+                      begin={`${0.95 + index * 0.16}s`}
+                      dur={`${3.6 + index * 0.35}s`}
+                      repeatCount="indefinite"
+                      path={path}
+                    />
+                  </circle>
+                )}
               </g>
             ))}
           </svg>

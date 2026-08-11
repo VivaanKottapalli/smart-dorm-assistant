@@ -1,0 +1,136 @@
+name: CI
+
+on:
+  push:
+    branches: ["main"]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  backend:
+    name: Backend / Python 3.12
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:17-alpine
+        env:
+          POSTGRES_DB: smart_dorm_ci
+          POSTGRES_USER: smart_dorm
+          POSTGRES_PASSWORD: smart_dorm_ci
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U smart_dorm -d smart_dorm_ci"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 12
+    defaults:
+      run:
+        working-directory: backend
+    env:
+      DATABASE_URL: postgresql+psycopg2://smart_dorm:smart_dorm_ci@localhost:5432/smart_dorm_ci
+      JWT_SECRET_KEY: ci-secret-only-at-least-32-characters
+      ENVIRONMENT: test
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: backend/requirements-dev.txt
+      - run: python -m pip install --upgrade pip
+      - run: python -m pip install -r requirements-dev.txt
+      - run: python -m ruff check app tests
+      - run: python -m compileall -q app
+      - run: python -m pip_audit -r requirements.txt
+      - run: python -m pytest -q
+      - run: python -m alembic upgrade head
+      - run: python -m alembic check
+
+  frontend:
+    name: Frontend / Node 22
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: frontend
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+      - run: npm ci
+      - run: npm run lint
+      - run: npm test
+      - run: npm run build
+      - run: npm audit --omit=dev --audit-level=high
+
+  firmware-policies:
+    name: Firmware / Policy tests and ESP32 build
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: esp32
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build and run telemetry policy tests
+        run: |
+          g++ -std=c++17 -Wall -Wextra -Werror -I. \
+            tests/telemetry_policy_test.cpp TelemetryPolicy.cpp \
+            -o /tmp/telemetry_policy_test
+          /tmp/telemetry_policy_test
+      - name: Build and run OTA policy tests
+        run: |
+          g++ -std=c++17 -Wall -Wextra -Werror -I. \
+            tests/ota_policy_test.cpp OtaPolicy.cpp \
+            -o /tmp/ota_policy_test
+          /tmp/ota_policy_test
+      - name: Build and run provisioning policy tests
+        run: |
+          g++ -std=c++17 -Wall -Wextra -Werror -I. \
+            tests/provisioning_policy_test.cpp ProvisioningPolicy.cpp \
+            -o /tmp/provisioning_policy_test
+          /tmp/provisioning_policy_test
+      - name: Install Arduino CLI
+        uses: arduino/setup-arduino-cli@v2
+        with:
+          version: "1.x"
+      - name: Cache Arduino platform and libraries
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.arduino15
+            ~/Arduino/libraries
+          key: arduino-esp32-3.3.10-libraries-v1
+      - name: Install pinned ESP32 build dependencies
+        run: |
+          arduino-cli config init --overwrite
+          arduino-cli config add board_manager.additional_urls \
+            https://espressif.github.io/arduino-esp32/package_esp32_index.json
+          arduino-cli core update-index
+          arduino-cli core install esp32:esp32@3.3.10
+          arduino-cli lib install \
+            "Adafruit GFX Library@1.12.6" \
+            "Adafruit SSD1306@2.5.17" \
+            "DHT sensor library@1.4.7"
+      - name: Compile production firmware
+        run: |
+          rm -rf /tmp/SmartDormESP32 /tmp/smart-dorm-build
+          mkdir -p /tmp/SmartDormESP32 /tmp/smart-dorm-build
+          cp ./*.cpp ./*.h ./*.ino ./partitions.csv /tmp/SmartDormESP32/
+          cp ./secrets.example.h /tmp/SmartDormESP32/secrets.h
+          arduino-cli compile \
+            --fqbn "esp32:esp32:esp32:PartitionScheme=custom" \
+            --output-dir /tmp/smart-dorm-build \
+            /tmp/SmartDormESP32
+          image_size=$(stat -c%s /tmp/smart-dorm-build/SmartDormESP32.ino.bin)
+          test "$image_size" -lt 1900544
+          echo "Firmware image: ${image_size} bytes / 1900544-byte OTA slot"

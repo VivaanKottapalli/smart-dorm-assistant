@@ -1,5 +1,10 @@
-import { motion } from 'framer-motion'
 import { AppLink } from '../../navigation'
+import {
+  MaskedText,
+  Reveal as MotionReveal,
+  StaggerGroup,
+  StaggerItem
+} from '../../motion/MotionPrimitives'
 
 export function Container({ as: Tag = 'div', className = '', children }) {
   return <Tag className={`sd-container ${className}`}>{children}</Tag>
@@ -12,51 +17,32 @@ export function SectionHeading({
   align = 'left',
   headingAs: Heading = 'h2'
 }) {
-  const MotionHeading = motion[Heading] || motion.h2
-
   return (
-    <motion.div
+    <StaggerGroup
       className={`sd-section-heading sd-section-heading--${align}`}
-      initial="hidden"
-      whileInView="visible"
-      viewport={{ once: true, amount: 0.5 }}
-      variants={{
-        hidden: {},
-        visible: { transition: { staggerChildren: 0.1 } }
-      }}
+      amount={0.45}
+      stagger={0.1}
     >
-      <motion.p
+      <StaggerItem
+        as="p"
         className="sd-eyebrow"
-        variants={{
-          hidden: { opacity: 0, x: -18 },
-          visible: { opacity: 1, x: 0 }
-        }}
-        transition={{ duration: 0.6 }}
+        direction="right"
+        distance={18}
       >
         {eyebrow}
-      </motion.p>
-      <MotionHeading
-        variants={{
-          hidden: { clipPath: 'inset(0 0 100% 0)', y: 24 },
-          visible: { clipPath: 'inset(0 0 0% 0)', y: 0 }
-        }}
-        transition={{ duration: 0.9, ease: [0.16, 1, 0.3, 1] }}
-      >
-        {title}
-      </MotionHeading>
+      </StaggerItem>
+      <MaskedText as={Heading} lines={[title]} amount={0.45} />
       {copy && (
-        <motion.p
+        <StaggerItem
+          as="p"
           className="sd-section-copy"
-          variants={{
-            hidden: { opacity: 0, filter: 'blur(8px)' },
-            visible: { opacity: 1, filter: 'blur(0px)' }
-          }}
-          transition={{ duration: 0.75 }}
+          direction="fade"
+          blur={8}
         >
           {copy}
-        </motion.p>
+        </StaggerItem>
       )}
-    </motion.div>
+    </StaggerGroup>
   )
 }
 
@@ -76,20 +62,7 @@ export function CTAButton({
   )
 }
 
-export function Reveal({ children, className = '', delay = 0, as = 'div' }) {
-  const Component = motion[as] || motion.div
-  return (
-    <Component
-      className={className}
-      initial={{ opacity: 0, y: 28 }}
-      whileInView={{ opacity: 1, y: 0 }}
-      viewport={{ once: true, amount: 0.2 }}
-      transition={{ duration: 0.75, delay, ease: [0.22, 1, 0.36, 1] }}
-    >
-      {children}
-    </Component>
-  )
-}
+export { MotionReveal as Reveal }
 
 export function ScrollProgress({ labels }) {
   return (

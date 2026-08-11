@@ -3,6 +3,7 @@ import { motion } from 'framer-motion'
 import ProductVisual from './ProductVisual'
 import { Container, CTAButton } from './Primitives'
 import { useReducedMotion } from '../../hooks/useReducedMotion'
+import { MaskedText } from '../../motion/MotionPrimitives'
 
 export default function HeroSection({ authenticated }) {
   const authTarget = authenticated ? '/dashboard' : '/register'
@@ -55,10 +56,13 @@ export default function HeroSection({ authenticated }) {
           >
             THE ENVIRONMENT, UNDERSTOOD.
           </motion.p>
-          <h1 aria-label="Your room is always telling you something.">
-            <span className="sd-hero__title-line"><span>Your room is always</span></span>
-            <span className="sd-hero__title-line"><span>telling you something.</span></span>
-          </h1>
+          <MaskedText
+            as="h1"
+            lines={['Your room is always', 'telling you something.']}
+            ariaLabel="Your room is always telling you something."
+            trigger="mount"
+            delay={0.28}
+          />
           <motion.p
             className="sd-hero__lede"
             initial={{ opacity: 0, y: 12, filter: 'blur(8px)' }}
